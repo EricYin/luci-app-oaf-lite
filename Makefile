@@ -24,7 +24,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-oaf-lite
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_MAINTAINER:=xxosdev <https://github.com/xxosdev>
 
@@ -97,6 +97,12 @@ define Package/luci-app-oaf-lite/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/oaf-lite $(1)/usr/bin/oaf-lite
 
 	# (b) htdocs/ → /www（页面静态资源 + cgi-bin/oaf_live）
+	#     ├─ oaf/app_icons/<id>.png   应用图标（569 个官方 id + 20011 微软）
+	#     └─ oui/                     IEEE 前缀表 + 38 个品牌 logo + oui.js
+	#         ↑ 前端 user_list.htm 里 OUI_BASE='<%=resource%>/oui'，
+	#           vendors-*.json 和 <brand>.svg 都从这里取；少了它控制台会刷
+	#           "vendors-d337209f8c00.json 404" / "xiaomi.svg 404"，
+	#           设备头像全部退化成线稿。整目录随 htdocs 一起铺，不需要额外规则。
 	$(INSTALL_DIR) $(1)/www
 	$(CP) ./htdocs/. $(1)/www/
 
