@@ -433,9 +433,27 @@ function api_get_system_base_info()
 		end
 	end
 
+	-- 硬件卸载画像：开关状态、PPE 表项数、NPU 有没有挂上、
+	-- 以及 WAN 口 MAC 层的真实总量（唯一不受卸载影响的口径）。
+	local off
+	if traffic then
+		local ok, v = pcall(traffic.offload_status)
+		if ok and type(v) == "table" then off = v end
+	end
+	off = off or {}
+
 	json_out({
 		user_session_enable = data.user_session_enable or 0,
-		wireless_support    = support
+		wireless_support    = support,
+		hw_offload          = off.hw_offload     or 0,
+		ppe_active          = off.ppe_active     or 0,
+		npu_attached        = off.npu_attached   or 0,
+		ppe_flows           = off.ppe_flows      or 0,
+		feature_ok          = off.feature_ok     or 0,
+		stats_reliable      = off.stats_reliable or 1,
+		wan_if              = off.wan_if         or "",
+		wan_rx              = off.wan_rx         or 0,
+		wan_tx              = off.wan_tx         or 0,
 	})
 end
 

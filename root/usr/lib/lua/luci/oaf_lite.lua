@@ -1143,4 +1143,112 @@ function M.users()
 	return raw.users or {}
 end
 
+-- ---------------------------------------------------------------- 硬件卸载状态
+-- 本模块和 C 采样器原来都假设「PPE 会把 MIB 回写进 conntrack」，实测不成立：
+-- AN7581 走 991 补丁的 CPU 直编路径时 eth->npu 为 NULL，PPE 表项压根不带
+-- 计数，而 conntrack 在打上 [HW_OFFLOAD] 之后完全冻结（实测 111.8MB 的下载
+-- 只留下 46965B，随后 18 秒纹丝不动）。所以这个状态必须在 Lua 层自己判，
+-- 不能信 stats.json 里那个恒 0 的 hw_offload_unreliable —— C 侧 hnat_detect()
+-- 探的是 /sys/module/airoha_ppe，而 PPE 是编进内核的，那个目录根本不存在，
+-- 于是永远落到 "software / conntrack-only" 分支。
+--
+-- 这里同时给出 WAN 口的 MAC 层计数：那是这台机器上唯一不受卸载影响的
+-- 真实总量，用来告诉用户「页面上的数偏小了多少」。
+local PPE_CFG      = "/sys/kernel/debug/ppe/config"
+local PPE_ENTRIES  = "/sys/kernel/debug/ppe/entries"
+local FEATURE_LIBS = { "/etc/fwxd/feature.cfg", "/etc/fwxd/feature.bin" }
+
+local off_cache, off_at = nil, 0
+local OFF_TTL = 5
+
+local function count_lines(path)
+	local n, f = 0, io.open(path, "r")
+	if not f then return 0 end
+	for _ in f:lines() do n = n + 1 end
+	f:close()
+	return n
+end
+
+-- 默认路由所在的接口就是 WAN（静态/PPPoE 都成立：PPPoE 时是 pppoe-wan）
+local function wan_iface()
+	local f = io.open("/proc/net/route", "r")
+	if not f then return nil end
+	f:read("*l")
+	local dev
+	for line in f:lines() do
+		local ifn, dest = line:match("^(%S+)%s+(%x+)")
+		if ifn and dest == "00000000" then dev = ifn; break end
+	end
+	f:close()
+	return dev
+end
+
+local function read_bytes(path)
+	local f = io.open(path, "r")
+	if not f then return 0 end
+	local v = tonumber((f:read("*l") or ""):match("%d+")) or 0
+	f:close()
+	return v
+end
+
+function M.offload_status()
+	local now = os.time()
+	if off_cache and now - off_at < OFF_TTL then
+		return off_cache
+	end
+	off_at = now
+
+	local st = {
+		hw_offload     = 0,   -- 防火墙里 flow_offloading(_hw) 开着
+		ppe_active     = 0,   -- PPE 已初始化（在管转发）
+		npu_attached   = 0,   -- PPE 挂在 NPU 上（硬件每流统计的前提）
+		ppe_flows      = 0,   -- 当前 PPE 表项条数
+		feature_ok     = 0,   -- 特征库在不在
+		stats_reliable = 1,   -- 页面上的每流数字能不能当真
+		wan_if         = "",
+		wan_rx         = 0,
+		wan_tx         = 0,
+	}
+
+	local f = io.open(PPE_CFG, "r")
+	if f then
+		local raw = f:read("*a") or ""
+		f:close()
+		if raw:match("ppe_initialized:%s*1") then st.ppe_active = 1 end
+		if raw:match("npu_attached:%s*1")   then st.npu_attached = 1 end
+	end
+	st.ppe_flows = count_lines(PPE_ENTRIES)
+
+	local fw = io.open("/etc/config/firewall", "r")
+	if fw then
+		local raw = fw:read("*a") or ""
+		fw:close()
+		-- 硬件卸载和软件 flowtable 都会让 conntrack 停在卸载那一刻，
+		-- 对「每流数字可不可信」是同一件事
+		if raw:match("option%s+flow_offloading_hw%s+['\"]?1")
+			or raw:match("option%s+flow_offloading%s+['\"]?1") then
+			st.hw_offload = 1
+		end
+	end
+
+	for _, p in ipairs(FEATURE_LIBS) do
+		local fh = io.open(p, "r")
+		if fh then fh:close(); st.feature_ok = 1; break end
+	end
+
+	if st.hw_offload == 1 and st.ppe_flows > 0 then
+		st.stats_reliable = 0
+	end
+
+	local dev = wan_iface()
+	if dev then
+		st.wan_if = dev
+		st.wan_rx = read_bytes("/sys/class/net/" .. dev .. "/statistics/rx_bytes")
+		st.wan_tx = read_bytes("/sys/class/net/" .. dev .. "/statistics/tx_bytes")
+	end
+
+	off_cache = st
+	return st
+end
+
 return M

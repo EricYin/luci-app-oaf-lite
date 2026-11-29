@@ -1611,11 +1611,65 @@
 			}
 		} catch (e) {}
 	});
+
+	// --- 硬件卸载提示 -------------------------------------------------------
+	// 本页所有明细（应用排行、协议分布、今日流量、小时曲线）都来自 conntrack
+	// 计数，而包一旦被 PPE 接管就不再经过 netfilter —— 实测一条 111.8MB 的
+	// 下载在 conntrack 里只留下 46965B。与其让人对着几乎是 0 的图猜，不如直说。
+	(function () {
+		var waited = 0;
+		function fmt(v) {
+			v = Number(v) || 0;
+			var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+			while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+			return (i === 0 ? v : v.toFixed(2)) + ' ' + u[i];
+		}
+
+		function render(d) {
+			var box = document.getElementById('oaf_offload_note');
+			// 本段脚本在正文之前执行，body 还没解析完时元素取不到，等它一下
+			if (!box && d && waited++ < 40) {
+				setTimeout(function () { render(d); }, 50);
+				return;
+			}
+			if (!box || !d) return;
+			var parts = [];
+			if (Number(d.stats_reliable) === 0) {
+				parts.push('<b>硬件加速（PPE）正在接管转发</b>：当前表项 '
+					+ (Number(d.ppe_flows) || 0) + ' 条'
+					+ (Number(d.npu_attached) ? '，已挂 NPU' : '，NPU 未挂载 → 没有硬件计数')
+					+ '。本页的应用排行、协议分布、今日流量与小时曲线<b>只覆盖没被卸载的流量</b>，'
+					+ '会明显偏小，只能当趋势看，不能当账单。');
+			}
+			if (Number(d.feature_ok) === 0) {
+				parts.push('特征库未安装（应为 <code>/etc/fwxd/feature.cfg</code>），'
+					+ '所有应用都会归到「未识别」。');
+			}
+			if (!parts.length) { box.style.display = 'none'; return; }
+			if (d.wan_if) {
+				parts.push('WAN（' + d.wan_if + '）真实累计：<b>↓ ' + fmt(d.wan_rx)
+					+ '</b> / <b>↑ ' + fmt(d.wan_tx) + '</b>　本次开机以来，'
+					+ 'MAC 层计数，不受卸载影响。');
+			}
+			box.innerHTML = '<div style="border-left:3px solid #BA7517;'
+				+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 14px;'
+				+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
+				+ parts.join('<br>') + '</div>';
+			box.style.display = '';
+		}
+
+		try {
+			new OAFXHR().get("<%=url('admin/status/oaf_users/api/get_system_base_info')%>",
+				{},
+				function (x, d) { render(d); });
+		} catch (e) {}
+	})();
 //]]></script>
 
 <div class="cbi-map">
 	<div class="cbi-section">
 		<div style="padding: 20px; border-radius: 5px; background: inherit; color: inherit;">
+			<div id="oaf_offload_note" style="display: none;"></div>
 			<div class="user-detail-header">
 				<a href="<%=url("admin/status/oaf_users/list")%>" class="detail-back-link" title="<%:Back%>">
 					<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5.5 9 12l6.5 6.5-1.4 1.4L6.2 12l7.9-7.9 1.4 1.4z"></path></svg>

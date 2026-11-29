@@ -212,11 +212,50 @@ function oafAppIconSrc(id) {
 			}
 		}
 
+		// 硬件卸载下，本页的每流数字只是「没被卸载掉的那部分」的残值。
+		// 与其让用户以为设备真的只跑了几 KB/s，不如把真相和真实总量一起摆出来。
+		// 具体数值由后端 offload_status() 算（Lua 侧，不信 C 那个恒 0 的标志）。
+		function oafFmtBytes(v) {
+			v = Number(v) || 0;
+			var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+			while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+			return (i === 0 ? v : v.toFixed(2)) + ' ' + u[i];
+		}
+
+		function renderOffloadNote(d) {
+			var box = document.getElementById('oaf_offload_note');
+			if (!box || !d) return;
+			var parts = [];
+			if (Number(d.stats_reliable) === 0) {
+				parts.push('<b>硬件加速（PPE）正在接管转发</b>：当前表项 '
+					+ (Number(d.ppe_flows) || 0) + ' 条'
+					+ (Number(d.npu_attached) ? '，已挂 NPU' : '，NPU 未挂载 → 没有硬件计数')
+					+ '。下表每台设备的「上行/下行速率」「流量」<b>只统计没被卸载的零碎流量</b>，'
+					+ '实测会低 2~3 个数量级，不要用它们判断谁在占带宽。');
+			}
+			if (Number(d.feature_ok) === 0) {
+				parts.push('特征库未安装（应为 <code>/etc/fwxd/feature.cfg</code>），'
+					+ '所以「应用」列统一显示「未识别」。');
+			}
+			if (!parts.length) { box.style.display = 'none'; return; }
+			if (d.wan_if) {
+				parts.push('WAN（' + d.wan_if + '）真实累计：<b>↓ ' + oafFmtBytes(d.wan_rx)
+					+ '</b> / <b>↑ ' + oafFmtBytes(d.wan_tx) + '</b>　本次开机以来，'
+					+ 'MAC 层计数，不受卸载影响。');
+			}
+			box.innerHTML = '<div style="border-left:3px solid #BA7517;'
+				+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 12px;'
+				+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
+				+ parts.join('<br>') + '</div>';
+			box.style.display = '';
+		}
+
 		function loadSystemBaseInfo(callback) {
 			new OAFXHR().get("<%=url('admin/status/oaf_users/api/get_system_base_info')%>", {}, function(x, data) {
 				sys_wireless_support = !!(data && Object.prototype.hasOwnProperty.call(data, 'wireless_support'));
 				user_rssi_enable = sys_wireless_support;
 				applyCapabilityColumnVisibility();
+				renderOffloadNote(data);
 				if (callback) callback();
 			});
 		}
@@ -2034,6 +2073,8 @@ function oafAppIconSrc(id) {
 //]]></script>
 
 <div class="user-status-content" style="max-height: 1000px; overflow-y: auto; overflow-x: auto; padding-right: 20px;">
+
+	<div id="oaf_offload_note" style="display: none;"></div>
 
 	<div class="cbi-section cbi-tblsection">
 
