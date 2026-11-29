@@ -1,10 +1,13 @@
 #!/bin/sh
 # 把 OAF 特征库补装到设备的 /etc/fwxd/ 并重启采样器。
 #
-# 为什么需要这个脚本：特征库是 OAF 的私有库（文件头写明「仅限购买者个人使用，
-# 严禁公开给任何第三方或集成到固件中出售」），所以它不随本仓库分发、也不进
-# 固件构建。而 /etc 在 overlayfs 上，重启不丢、**刷机才丢** —— 每次 sysupgrade
-# 之后跑一遍本脚本即可，不需要重新编译固件。
+# 为什么需要这个脚本：官方特征库是买来的私有库（文件头写明「仅限购买者个人
+# 使用，严禁公开给任何第三方或集成到固件中出售」），所以它不随本仓库分发、
+# 也不进固件构建。而 /etc 在 overlayfs 上，重启不丢、**刷机才丢** —— 每次
+# sysupgrade 之后跑一遍本脚本即可，不需要重新编译固件。
+#
+# 注意：本项目自己写的补充库 root/etc/fwxd/feature.local.cfg 是随固件装的，
+# 刷完机就有。这个脚本只补「官方库」那两份文件（以及顺手把补充库对齐到当前版本）。
 #
 # 用法：
 #   tools/install-feature-lib.sh                     # 用默认源目录和 192.168.13.1
@@ -35,16 +38,17 @@ done
 
 # feature.local.cfg 是本项目自己的补充库（补官方私有库覆盖不到的 CDN 域名），
 # 跟 feature.cfg/bin 不是一回事：后者是买来的、不能进仓库，前者是我们写的。
-# 所以源目录里没有它时，回落到仓库内的 tools/feature.local.cfg —— 这样只要
-# 从 _ref 里拿官方库、补充库永远跟着仓库走，不会因为换机器而丢。
+# 所以源目录里没有它时，回落到包里的 root/etc/fwxd/feature.local.cfg —— 这份
+# 是随固件一起装的（Makefile 的 (d) 段铺 root/ 树），正常情况下设备上已经有；
+# 这里再推一遍是为了固件升级后版本对齐，不是缺文件才需要。
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 case " $FILES " in
 *" feature.local.cfg "*)
 	;;
 *)
-	if [ -f "$SELF_DIR/feature.local.cfg" ]; then
-		FILES="$FILES $SELF_DIR/feature.local.cfg"
-		echo "→ feature.local.cfg 用仓库内置版本: $SELF_DIR/feature.local.cfg"
+	if [ -f "$SELF_DIR/../root/etc/fwxd/feature.local.cfg" ]; then
+		FILES="$FILES $SELF_DIR/../root/etc/fwxd/feature.local.cfg"
+		echo "→ feature.local.cfg 用包内置版本: $SELF_DIR/../root/etc/fwxd/feature.local.cfg"
 	fi
 	;;
 esac

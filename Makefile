@@ -13,7 +13,7 @@
 # ║                                                                          ║
 # ║ 这里改用 ponwrt（61555012/Actions-OpenWrt-ponwrt）里已经跑通的           ║
 # ║ package.mk 写法：Build/Prepare + Build/Compile + Package/install 全部     ║
-# ║ 显式，四层文件由 install 段逐条拷贝。代价多 10 行，收益是编译行为完全     ║
+# ║ 显式，五段文件由 install 段逐条拷贝。代价多 10 行，收益是编译行为完全     ║
 # ║ 可预测 —— 这条路线在 ponwrt 上实际编过、刷过机。                          ║
 # ╚══════════════════════════════════════════════════════════════════════════╝
 #
@@ -24,7 +24,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-oaf-lite
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_MAINTAINER:=xxosdev <https://github.com/xxosdev>
 
@@ -89,7 +89,7 @@ define Build/Compile
 endef
 
 # ╔══════════════════════════════════════════════════════════════════════════╗
-# ║ [3/4] Package/install —— 四层文件逐条落盘                                 ║
+# ║ [3/4] Package/install —— 五段文件逐条落盘                                 ║
 # ╠══════════════════════════════════════════════════════════════════════════╣
 # ║ 全部用 $(CP)（= cp -fpR）：-p 保住执行位，oaf_live / init.d 必须 0755。    ║
 # ║ `./xxx/.` 是把目录内容铺进目标目录，而不是多套一层同名目录。              ║
@@ -113,10 +113,44 @@ define Package/luci-app-oaf-lite/install
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci
 	$(CP) ./luasrc/. $(1)/usr/lib/lua/luci/
 
-	# (d) root/ → 根（etc/config、etc/init.d、etc/uci-defaults、
+	# (d) root/ → 根（etc/config、etc/init.d、etc/uci-defaults、etc/fwxd、
 	#     usr/lib/lua/luci/{oaf_lite.lua,oaf_app_names.lua,i18n}、usr/share/oaf_status）
+	#
+	#     ★ etc/fwxd/feature.local.cfg 就在这棵树里，靠这一行装到
+	#       /etc/fwxd/feature.local.cfg。它是应用名能不能显示的前提：
+	#       oaf_lite.c 只在「正库同目录」找这个文件名，路径写死，不能挪。
+	#       2026-11-30 那次刷机后 app 全是 OTHER、设备上 /etc/fwxd 根本不存在，
+	#       原因就是这份文件当时还放在 tools/ 下、没有任何安装规则 ——
+	#       只改了源码没改 install 段，编译必然「成功」但功能必然缺失。
 	$(INSTALL_DIR) $(1)
 	$(CP) ./root/. $(1)/
+
+	# (e) 官方私有特征库：可选注入（**不入库**）
+	#     feature.cfg / feature.bin 是购买来的库，文件头写明「仅限购买者个人
+	#     使用，严禁公开给任何第三方或集成到固件中出售」。本仓库是公开的，所以
+	#     这两份文件不进 git（见 .gitignore 的 private/），只有本地私有编译时
+	#     手动放进去：
+	#         luci-app-oaf-lite/private/feature.bin
+	#         luci-app-oaf-lite/private/feature.cfg
+	#     放进去 → 编进固件，刷完机就有全部官方协议特征；
+	#     没放   → 静默跳过，固件里只有 feature.local.cfg 那 40 多个高频域名，
+	#              长尾应用落到 OTHER（不报错、不影响编译）。
+	#     已经刷好机的设备想补库，不用重编：跑 tools/install-feature-lib.sh。
+	#
+	#     写法用 shell 的 if 而不是 $(if ...)：$(if c,t,e) 按逗号切参数，echo 里
+	#     只要出现一个逗号就会被切成三段；而且 if 的最后一条命令是 INSTALL_DATA，
+	#     它失败时整段返回非零，构建会红 —— 不会静默出一个没有特征库的固件。
+	#     全程不用 shell 变量，回避 $$ 转义层数的问题。
+	if [ -f ./private/feature.cfg ]; then \
+		echo "  + /etc/fwxd/feature.cfg (private 不入库)"; \
+		$(INSTALL_DIR) $(1)/etc/fwxd; \
+		$(INSTALL_DATA) ./private/feature.cfg $(1)/etc/fwxd/feature.cfg; \
+	fi
+	if [ -f ./private/feature.bin ]; then \
+		echo "  + /etc/fwxd/feature.bin (private 不入库)"; \
+		$(INSTALL_DIR) $(1)/etc/fwxd; \
+		$(INSTALL_DATA) ./private/feature.bin $(1)/etc/fwxd/feature.bin; \
+	fi
 endef
 
 # ╔══════════════════════════════════════════════════════════════════════════╗
@@ -130,6 +164,14 @@ define Package/luci-app-oaf-lite/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	chmod 0755 /www/cgi-bin/oaf_live 2>/dev/null
 	chmod 0755 /etc/init.d/oaf-lite 2>/dev/null
+	chmod 0644 /etc/fwxd/feature.local.cfg 2>/dev/null
+	# 特征库自检：官方库不进固件（私有授权），缺了只会让长尾应用变 OTHER。
+	# 这里把话说明白，省得下次又变成「怎么协议库没安装」的悬案。
+	if [ ! -s /etc/fwxd/feature.cfg ] && [ ! -s /etc/fwxd/feature.bin ]; then
+		echo "  ! /etc/fwxd/ 下只有 feature.local.cfg（项目自带的补充库）。"
+		echo "    官方私有特征库不随固件分发，需要的话把 feature.cfg/feature.bin"
+		echo "    放进 /etc/fwxd/ 后 /etc/init.d/oaf-lite restart。"
+	fi
 	[ -x /etc/init.d/oaf-lite ] && /etc/init.d/oaf-lite enable
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	rm -rf /tmp/luci-modulecache/ 2>/dev/null

@@ -13,4 +13,14 @@ if [ ! -s "$LMO" ] && [ -s "$B64" ]; then
 fi
 
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+
+# 特征库自检（首次启动时留一条日志，刷完机就知道 app 名为什么是 OTHER）
+#   feature.local.cfg 随包安装（Makefile (d) 段铺 root/ 树），正常一定存在；
+#   feature.cfg / feature.bin 是私有授权库，不进固件，需要单独补。
+if [ ! -s /etc/fwxd/feature.local.cfg ]; then
+	logger -t oaf-lite "feature.local.cfg 缺失（包应自带，安装不完整？）"
+fi
+if [ ! -s /etc/fwxd/feature.cfg ] && [ ! -s /etc/fwxd/feature.bin ]; then
+	logger -t oaf-lite "官方特征库缺失，仅 feature.local.cfg 生效：高频应用可识别，长尾应用显示 OTHER。补库见 luci-app-oaf-lite/tools/install-feature-lib.sh"
+fi
 exit 0
