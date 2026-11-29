@@ -138,6 +138,16 @@ typedef struct {
     int      online;
     uint64_t round_bytes;           /* for the active-seconds gate */
     uint64_t round_appbytes[OL_MAX_APPS];
+    /* ---- per-station 对账（wifi.c）-----------------------------------
+     * tick_*：本拍 conntrack 已经给这个客户端记了多少，account() 里累加，
+     *         acct_snapshot() 开头清零。
+     * recon_*：本拍需要补记的差额（硬件增量 - tick_*），在 wifi_reconcile()
+     *         的第一遍算出来存这里，第二遍按 WAN 预算比例应用。
+     * sta_up/sta_down：硬件累计值，只用于自检和日志，不参与记账。 */
+    uint64_t tick_up, tick_down;
+    uint64_t recon_up, recon_down;
+    uint64_t sta_up, sta_down;
+    int      is_wifi;
 } client_t;
 
 typedef struct {
@@ -238,5 +248,13 @@ void        acct_roll_day(const char *newday);
 void        acct_state_save(void);
 void        acct_state_load(void);
 int         acct_selftest(void);
+
+/* ---- wifi.c：per-station 硬件字节计数 ---------------------------------
+ * 见 wifi.c 文件头的长注释（为什么必须走这一路、AN7581 上的实测数据、
+ * 方向约定、以及为什么用 WAN 增量做预算上限）。 */
+int  wifi_poll(void);       /* 扫一拍；<0 表示不可用 */
+int  wifi_take(const char *mac, uint64_t *up, uint64_t *down);
+int  wifi_ready(void);
+int  wifi_station_count(void);
 
 #endif /* OAF_LITE_COMMON_H */

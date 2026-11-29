@@ -40,6 +40,9 @@ include $(INCLUDE_DIR)/package.mk
 # │ +libuci-lua       luci.oaf_lite 读 /etc/config/oaf-lite                   │
 # │ +lua              /www/cgi-bin/oaf_live 的 shebang 是 #!/usr/bin/lua      │
 # │ +conntrack        acct.c 用 `conntrack -E` 收 DESTROY 事件（有 fallback） │
+# │ +iw               wifi.c 用 `iw dev X station dump` 读 WiFi per-station  │
+# │                   硬件计数。没有它也能跑，只是 WiFi 客户端的流量只能退回  │
+# │                   conntrack，卸载流会冻住 → 数字偏小                     │
 # │                                                                          │
 # │ 刻意不写 +libpthread —— 源码里没有任何 pthread_ 调用，musl 目标下少一个   │
 # │ 可能解析不到的依赖就少一个坑。                                            │
@@ -50,7 +53,7 @@ define Package/luci-app-oaf-lite
   SUBMENU:=3. Applications
   TITLE:=User List · 终端流量统计（lightweight L7 sampler）
   URL:=https://github.com/xxosdev/luci-app-oaf-lite
-  DEPENDS:=+luci-base +luci-compat +luci-lib-jsonc +luci-lib-nixio +libuci-lua +lua +conntrack
+  DEPENDS:=+luci-base +luci-compat +luci-lib-jsonc +luci-lib-nixio +libuci-lua +lua +conntrack +iw
   CONFLICTS:=luci-app-oaf
 endef
 

@@ -790,6 +790,7 @@ static void account(const char *mac, uint64_t du, uint64_t dd,
     h = hour_idx(ts);
     if (h < 0 || h > 23) h = 0;
     c->up += du; c->down += dd;
+    c->tick_up += du; c->tick_down += dd;
     c->hours[h].up += du; c->hours[h].down += dd;
     if (fam == 6) { c->up6 += du; c->down6 += dd; }
     ai = app_get(c, appid);
@@ -991,6 +992,122 @@ static int ct_src_peek(const char *line, char *s1, size_t n1, char *s2, size_t n
     return 1;
 }
 
+/* ── per-station 对账 ────────────────────────────────────────────────────
+ *
+ * 背景见 wifi.c 文件头。这里只做「补差额」：
+ *
+ *   本拍硬件增量（iw station dump） − 本拍 conntrack 已记的量 = 应补差额
+ *
+ * 补进去的字节按 appid=0（未识别）记账 —— 这些正是 conntrack 看不到的卸载
+ * 流量，本来就没有应用名，硬塞给某个应用反而造假。应用归类继续完全由
+ * conntrack 负责，两套口径不会互相污染。
+ *
+ * WAN 预算：补记总量不得超过本拍 WAN 口的实际增量。没有这道闸，
+ * 「WiFi 客户端访问局域网 NAS」会让 station 计数暴涨而 WAN 计数不动，
+ * 结果整段内网流量被算成上网流量。 */
+static int read_u64_file(const char *path, uint64_t *out)
+{
+    FILE *f = fopen(path, "r");
+    unsigned long long v;
+    if (!f) return 0;
+    if (fscanf(f, "%llu", &v) != 1) { fclose(f); return 0; }
+    fclose(f);
+    *out = (uint64_t)v;
+    return 1;
+}
+
+/* /proc/net/route 的 Destination 是 0 表示默认路由，第二列 Iface 才是网口名。 */
+static int wan_iface(char *out, size_t cap)
+{
+    FILE *f = fopen("/proc/net/route", "r");
+    char line[256], name[32], dest[32];
+    int found = 0;
+
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%31s %31s", name, dest) != 2) continue;
+        if (strcmp(dest, "00000000") != 0) continue;
+        snprintf(out, cap, "%s", name);
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+/* 本拍 WAN 增量：up = WAN 发出去（客户端上行），down = WAN 收进来（客户端下行）。
+ * 计数器回绕或网口重建时直接归零，绝不让一个负数变成天文数字。 */
+static void wan_delta(uint64_t *up, uint64_t *down)
+{
+    static char     ifname[32];
+    static uint64_t prx, ptx;
+    static int      inited;
+    char path[128];
+    uint64_t rx = 0, tx = 0;
+
+    *up = *down = 0;
+    if (!ifname[0] && !wan_iface(ifname, sizeof(ifname))) return;
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_bytes", ifname);
+    if (!read_u64_file(path, &rx)) return;
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/tx_bytes", ifname);
+    if (!read_u64_file(path, &tx)) return;
+
+    if (!inited) { prx = rx; ptx = tx; inited = 1; return; }
+    if (rx >= prx) *down = rx - prx;
+    if (tx >= ptx) *up   = tx - ptx;
+    prx = rx;
+    ptx = tx;
+}
+
+static void wifi_reconcile(time_t now)
+{
+    static time_t last_log;
+    uint64_t need_up = 0, need_down = 0, bud_up = 0, bud_down = 0;
+    double sc_up = 1.0, sc_down = 1.0;
+    int i, touched = 0;
+
+    if (wifi_poll() < 0) return;
+    wan_delta(&bud_up, &bud_down);
+
+    /* 第一遍：算缺口，顺便把硬件累计值存起来备查 */
+    for (i = 0; i < G.n_clients; i++) {
+        client_t *c = &G.clients[i];
+        uint64_t su = 0, sd = 0;
+
+        c->recon_up = c->recon_down = 0;
+        if (!wifi_take(c->mac, &su, &sd)) continue;
+        c->is_wifi = 1;
+        c->sta_up += su;
+        c->sta_down += sd;
+        if (su > c->tick_up)   { c->recon_up   = su - c->tick_up;   need_up   += c->recon_up; }
+        if (sd > c->tick_down) { c->recon_down = sd - c->tick_down; need_down += c->recon_down; }
+        if (c->recon_up || c->recon_down) touched++;
+    }
+    if (!need_up && !need_down) return;
+
+    if (need_down > bud_down) sc_down = need_down ? (double)bud_down / (double)need_down : 0.0;
+    if (need_up   > bud_up)   sc_up   = need_up   ? (double)bud_up   / (double)need_up   : 0.0;
+
+    /* 第二遍：按比例补记 */
+    for (i = 0; i < G.n_clients; i++) {
+        client_t *c = &G.clients[i];
+        uint64_t du, dd;
+
+        if (!c->recon_up && !c->recon_down) continue;
+        du = (uint64_t)((double)c->recon_up   * sc_up);
+        dd = (uint64_t)((double)c->recon_down * sc_down);
+        c->recon_up = c->recon_down = 0;
+        if (!du && !dd) continue;
+        account(c->mac, du, dd, 0, 0, 0, now);
+    }
+
+    if ((sc_up < 0.999 || sc_down < 0.999) && now - last_log >= 60) {
+        last_log = now;
+        ol_log("wifi: %d station(s) topped up, WAN budget capped down=%.0f%% up=%.0f%%",
+               touched, sc_down * 100.0, sc_up * 100.0);
+    }
+}
+
 void acct_snapshot(time_t now)
 {
     FILE *f;
@@ -1000,9 +1117,17 @@ void acct_snapshot(time_t now)
     for (i = 0; i < G.n_clients; i++) {
         G.clients[i].flows = 0;
         G.clients[i].flows6 = 0;
+        /* 本拍 conntrack 给这个客户端记了多少，wifi_reconcile() 要拿它和
+         * 硬件增量对比；不清零就会把上一拍的量重复减掉。 */
+        G.clients[i].tick_up = 0;
+        G.clients[i].tick_down = 0;
     }
     f = fopen("/proc/net/nf_conntrack", "r");
-    if (!f) { ol_log("acct: /proc/net/nf_conntrack unavailable"); return; }
+    if (!f) {
+        ol_log("acct: /proc/net/nf_conntrack unavailable");
+        wifi_reconcile(now);           /* 没有 conntrack 也要让硬件计数落地 */
+        return;
+    }
     while (fgets(line, sizeof(line), f)) {
         char sa[46], sb[46];
         const char *m;
@@ -1024,6 +1149,9 @@ void acct_snapshot(time_t now)
         ct_settle(&o, now, 0, m, m_is_s1);
     }
     fclose(f);
+    /* conntrack 这一拍的行全部settle完之后再对账：顺序反了的话，
+     * 补记的那部分会被后面的 tick_up 再算一遍差额，等于补两次。 */
+    wifi_reconcile(now);
     if (!G.flows) return;
     for (i = 0; i < OL_MAX_FLOWS; i++) {
         flow_t *fl = &G.flows[i];
@@ -2043,6 +2171,15 @@ int acct_init(void)
      * 快照才有机会做晚绑定，白丢一个采样周期。 */
     acct_state_load();
     acct_seed_baseline();
+    /* per-station 对账的基线：站点计数在这里取第一次读数（只当基线，增量
+     * 丢掉），WAN 计数同理。不预热的话第一拍没有预算，会把开机那一刻的
+     * 历史字节当成一次补记。 */
+    {
+        uint64_t wu, wd;
+        wifi_poll();
+        wan_delta(&wu, &wd);
+        (void)wu; (void)wd;
+    }
     acct_write_meta();
     ol_log("acct: init backend=%d (%s), %d clients", G.backend,
            G.backend_note, G.n_clients);

@@ -22,7 +22,7 @@ LDFLAGS ?=
 PREFIX  ?= /usr
 DESTDIR ?=
 
-SRCS   = oaf_lite.c feature.c probe.c acct.c util.c
+SRCS   = oaf_lite.c feature.c probe.c acct.c wifi.c util.c
 OBJS   = $(SRCS:.c=.o)
 TARGET = oaf-lite
 
