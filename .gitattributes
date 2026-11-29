@@ -1,0 +1,8 @@
+# 统一 LF：OpenWrt 在 Linux 上编译，CRLF 会导致
+#   #!/bin/sh\r  → bad interpreter
+#   Makefile recipe 行尾 \r → 命令找不到
+* text=auto eol=lf
+
+# 二进制资源，禁止任何换行转换
+*.png binary
+*.lmo binary
