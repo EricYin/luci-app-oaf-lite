@@ -234,6 +234,9 @@ void        acct_rates(double dt);
 void        acct_write_json(int full);
 void        acct_write_meta(void);
 void        acct_roll_day(const char *newday);
+/* 归因表（远端 IP -> 域名 / 应用）的跨进程存活。见 acct.c 里的长注释。 */
+void        acct_state_save(void);
+void        acct_state_load(void);
 int         acct_selftest(void);
 
 #endif /* OAF_LITE_COMMON_H */

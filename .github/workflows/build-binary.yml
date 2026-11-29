@@ -1,0 +1,83 @@
+# 只编 oaf-lite 这一个用户态程序，产出 aarch64 静态二进制。
+#
+# 为什么单独有这个工作流：整机固件编译要两个多小时，而 oaf-lite 是个纯 C 的
+# 独立可执行文件，交叉编译只要几十秒。改采样逻辑（归因、账务、JSON 输出）
+# 时完全不需要重刷固件 —— 编出来 scp 到 /usr/bin/oaf-lite 再 restart 就生效。
+# 只有改内核、改 LuCI 静态资源、改 init 脚本时才需要走整机编译。
+#
+# 产物：Release「binary-latest」里的 oaf-lite（aarch64, 静态链接 musl）。
+# 设备侧替换：
+#   /etc/init.d/oaf-lite stop
+#   cp /usr/bin/oaf-lite /usr/bin/oaf-lite.bak
+#   (scp 新二进制到 /usr/bin/oaf-lite && chmod 755)
+#   /etc/init.d/oaf-lite start
+#
+# 注意：这是过渡手段。正式发版仍然要整机编译，让 ipk 走 package.mk。
+
+name: build-binary
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '.github/workflows/build-binary.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 本机 gcc 先编一遍（报错信息比交叉编译好读）
+        run: |
+          make -C src clean
+          make -C src
+          ./src/oaf-lite -v
+
+      - name: 取 aarch64-linux-musl 工具链
+        run: |
+          set -e
+          for u in \
+            https://musl.cc/aarch64-linux-musl-cross.tgz \
+            https://more.musl.cc/x86_64-linux-musl/aarch64-linux-musl-cross.tgz
+          do
+            echo "== $u"
+            if curl -fsSL --retry 3 --max-time 300 -o tc.tgz "$u"; then
+              tar xzf tc.tgz && break
+            fi
+          done
+          test -x aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+
+      - name: 交叉编译静态二进制
+        run: |
+          set -e
+          export PATH="$PWD/aarch64-linux-musl-cross/bin:$PATH"
+          make -C src clean
+          make -C src CC=aarch64-linux-musl-gcc LDFLAGS=-static
+          file src/oaf-lite
+          # 必须是静态链接：设备上 musl 版本对得上，但静态能免掉整类 ABI 意外
+          if file src/oaf-lite | grep -q 'dynamically linked'; then
+            echo "!! 不是静态链接，设备上可能跑不起来"; exit 1
+          fi
+          ls -l src/oaf-lite
+          sha256sum src/oaf-lite > sha256.txt && cat sha256.txt
+
+      - name: 发布滚动 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: binary-latest
+          name: oaf-lite 独立二进制（滚动更新）
+          body: |
+            由 CI 自动构建，对应 commit ${{ github.sha }}。
+
+            `oaf-lite` 是 aarch64（cortex-a53）静态链接二进制，可直接替换设备上的
+            `/usr/bin/oaf-lite`，不需要重刷整机固件。
+          files: |
+            src/oaf-lite
+            sha256.txt
+          fail_on_unmatched_files: true

@@ -57,7 +57,7 @@ static dnsrec_t dnsc[DNS_SLOTS];
 #define IPAPP_TTL   1800
 static ipapp_t ipapp[IPAPP_SLOTS];
 
-static void ipapp_remember(const char *ip, int appid)
+static void ipapp_put_at(const char *ip, int appid, time_t at)
 {
     uint32_t start, i;
     if (!ip || !*ip || appid <= 0) return;
@@ -68,13 +68,18 @@ static void ipapp_remember(const char *ip, int appid)
             G.now - ipapp[i].at > IPAPP_TTL) {
             ipapp[i].used = 1;
             ipapp[i].appid = appid;
-            ipapp[i].at = G.now;
+            ipapp[i].at = at;
             strncpy(ipapp[i].ip, ip, 45);
             ipapp[i].ip[45] = '\0';
             return;
         }
         i = (i + 1) % IPAPP_SLOTS;
     } while (i != start);
+}
+
+static void ipapp_remember(const char *ip, int appid)
+{
+    ipapp_put_at(ip, appid, G.now);
 }
 
 static int ipapp_lookup(const char *ip)
@@ -203,7 +208,7 @@ const char *acct_mac_for_ip(const char *ip)
     return NULL;
 }
 
-void acct_cache_dns(const char *ip, const char *host)
+static void dns_put_at(const char *ip, const char *host, time_t at)
 {
     char key[46];
     uint32_t i, start;
@@ -214,7 +219,7 @@ void acct_cache_dns(const char *ip, const char *host)
         if (!dnsc[i].used || strcmp(dnsc[i].ip, key) == 0 ||
             G.now - dnsc[i].at > DNS_TTL) {
             dnsc[i].used = 1;
-            dnsc[i].at = G.now;
+            dnsc[i].at = at;
             strncpy(dnsc[i].ip, key, 45);
             strncpy(dnsc[i].host, host, OL_MAX_HOST - 1);
             dnsc[i].host[OL_MAX_HOST - 1] = '\0';
@@ -222,6 +227,11 @@ void acct_cache_dns(const char *ip, const char *host)
         }
         i = (i + 1) % DNS_SLOTS;
     } while (i != start);
+}
+
+void acct_cache_dns(const char *ip, const char *host)
+{
+    dns_put_at(ip, host, G.now);
 }
 
 const char *acct_host_for_ip(const char *ip)
@@ -238,6 +248,86 @@ const char *acct_host_for_ip(const char *ip)
         i = (i + 1) % DNS_SLOTS;
     } while (i != start);
     return NULL;
+}
+
+/* ------------------------------------------- 归因表的跨重启存活（ipmap.tsv）
+ *
+ * 为什么需要它：PPE/HNAT 接管之后，一条流只有刚建立时的几个包会路过 CPU。
+ * 守护进程重启（换特征库、改配置、升级脚本）时流表是空的，只能把已有的
+ * conntrack 记录整批当成 baseline 接管 —— 这些流此后不会再出现首包，
+ * 拿不到 SNI；而客户端自己的 DNS 缓存还在有效期内，也不会重新解析，
+ * 于是「远端 IP -> 域名」这条唯一的补救路径同样断掉。
+ * 实测：装完特征库重启一次，2.9 MB 里 99.7% 挂在「未识别」上，而同一时刻
+ * hosts.json 里 tgalileo.com 已经命中 526 次。归因表活着，这些字节立刻就
+ * 能落到 20002 WorkBuddy。
+ *
+ * 存到 G.dir（/tmp/oaf-lite，tmpfs）而不是 /etc：重启守护进程能活下来，
+ * 整机重启随连接一起消失 —— 这正好是我们想要的语义，也不磨损 flash。
+ * 文件很小（最多 2048 条域名 + 1024 条应用，约 60 KB），全量快照时写一次。
+ */
+#define STATE_FILE "ipmap.tsv"
+
+void acct_state_save(void)
+{
+    char path[400], tmp[420];
+    FILE *f;
+    uint32_t i;
+    int n = 0;
+    snprintf(path, sizeof(path), "%s/%s", G.dir, STATE_FILE);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fputs("# oaf-lite attribution cache: type<TAB>ip<TAB>value<TAB>age_seconds\n", f);
+    for (i = 0; i < DNS_SLOTS; i++) {
+        long age;
+        if (!dnsc[i].used || !dnsc[i].host[0]) continue;
+        age = (long)(G.now - dnsc[i].at);
+        if (age < 0 || age >= DNS_TTL) continue;
+        fprintf(f, "H\t%s\t%s\t%ld\n", dnsc[i].ip, dnsc[i].host, age);
+        n++;
+    }
+    for (i = 0; i < IPAPP_SLOTS; i++) {
+        long age;
+        if (!ipapp[i].used || ipapp[i].appid <= 0) continue;
+        age = (long)(G.now - ipapp[i].at);
+        if (age < 0 || age >= IPAPP_TTL) continue;
+        fprintf(f, "A\t%s\t%d\t%ld\n", ipapp[i].ip, ipapp[i].appid, age);
+        n++;
+    }
+    fclose(f);
+    rename(tmp, path);
+    if (n == 0) ol_log("acct: attribution cache empty, nothing to persist");
+}
+
+void acct_state_load(void)
+{
+    char path[400], line[512];
+    FILE *f;
+    int nh = 0, na = 0;
+    snprintf(path, sizeof(path), "%s/%s", G.dir, STATE_FILE);
+    f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char ip[64], val[300];
+        long age = 0;
+        int appid = 0;
+        if (line[0] == 'H') {
+            if (sscanf(line + 1, "\t%63[^\t]\t%299[^\t]\t%ld", ip, val, &age) != 3)
+                continue;
+            if (age < 0 || age >= DNS_TTL) continue;
+            dns_put_at(ip, val, G.now - (time_t)age);
+            nh++;
+        } else if (line[0] == 'A') {
+            if (sscanf(line + 1, "\t%63[^\t]\t%d\t%ld", ip, &appid, &age) != 3)
+                continue;
+            if (age < 0 || age >= IPAPP_TTL) continue;
+            ipapp_put_at(ip, appid, G.now - (time_t)age);
+            na++;
+        }
+    }
+    fclose(f);
+    if (nh || na)
+        ol_log("acct: restored attribution cache: %d host(s), %d app(s)", nh, na);
 }
 
 static client_t *client_get(const char *mac, int create)
@@ -526,8 +616,14 @@ void acct_bind_flow(const probe_result_t *r)
      * 「同一个 CDN IP 上开几十条新连接」的形态——只要其中任意一条被
      * 抓到过 ClientHello，这个 IP 就有名字了，后面所有看不到首包的
      * 连接（包括守护进程启动前就已经在跑的、一直在灌流量的大流）都能
-     * 靠 acct_host_for_ip() 晚绑定认出来，而不是全部堆进「未识别」。 */
-    if (r->host[0] && r->remote_ip[0] && r->appid > 0)
+     * 靠 acct_host_for_ip() 晚绑定认出来，而不是全部堆进「未识别」。
+     *
+     * 早先这里还有个 `r->appid > 0` 的条件，本意是「只记能归类的 IP」。
+     * 那是错的：域名没命中特征库的流同样需要一个名字，否则 unknown_flows.json
+     * 里连 host 都是 null，用户看到「一条 23 MB 的流，什么都不知道」，
+     * 也就没法判断该往 feature.local.cfg 里补哪条域名。写成无条件之后，
+     * 这些流至少能显示成「misc-cdn.example.com 23 MB」，补一条规则就归类。 */
+    if (r->host[0] && r->remote_ip[0])
         acct_cache_dns(r->remote_ip, r->host);
     if (r->appid > 0 && f->appid == 0) f->appid = r->appid;
     if (r->proto_fixed) {
@@ -1809,6 +1905,7 @@ void acct_write_json(int full)
         write_day(b);
         probe_write_hosts(G.dir);
         write_unknown_flows();
+        acct_state_save();
     }
 }
 
@@ -1941,6 +2038,10 @@ int acct_init(void)
     if (gw_ip4[0]) ol_log("acct: LAN gateway %s (%s), local traffic excluded",
                           gw_ip4, G.lan_if);
     acct_refresh_macs();
+    /* 先把上次进程留下的「远端 IP -> 域名 / 应用」表捞回来，再接管现存的
+     * conntrack 记录。顺序反了的话，被当 baseline 接管的长连接要等到下一轮
+     * 快照才有机会做晚绑定，白丢一个采样周期。 */
+    acct_state_load();
     acct_seed_baseline();
     acct_write_meta();
     ol_log("acct: init backend=%d (%s), %d clients", G.backend,
@@ -2148,6 +2249,27 @@ int acct_selftest(void)
                    p6.s1, p6.d1, e6.s1, e6.d1);
         printf("%s IPv6 key normalised: proc and DESTROY agree\n",
                ok ? "PASS" : "FAIL");
+        if (!ok) return 1;
+    }
+    /* 归因表跨进程存活：写盘 -> 把内存表真的清空 -> 读回 -> 仍然认得这个 IP。
+     * 只测「写成功」不够，必须清空重读，否则漏掉 load 也能 PASS。 */
+    {
+        const char *probe_ip = "203.0.113.77";
+        const char *probe_host = "ipmap-selftest.example.com";
+        int ok;
+        acct_cache_dns(probe_ip, probe_host);
+        ipapp_remember(probe_ip, 3001);
+        ok = acct_host_for_ip(probe_ip) != NULL;
+        acct_state_save();
+        memset(dnsc, 0, sizeof(dnsc));
+        memset(ipapp, 0, sizeof(ipapp));
+        ok = ok && acct_host_for_ip(probe_ip) == NULL && ipapp_lookup(probe_ip) == 0;
+        acct_state_load();
+        ok = ok && acct_host_for_ip(probe_ip) != NULL &&
+             strcmp(acct_host_for_ip(probe_ip), probe_host) == 0 &&
+             ipapp_lookup(probe_ip) == 3001;
+        printf("%s attribution cache round-trip (%s, dns+ipapp)\n",
+               ok ? "PASS" : "FAIL", STATE_FILE);
         if (!ok) return 1;
     }
     acct_write_json(1);
