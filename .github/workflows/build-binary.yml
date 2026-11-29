@@ -39,26 +39,41 @@ jobs:
           make -C src
           ./src/oaf-lite -v
 
-      - name: 取 aarch64-linux-musl 工具链
+      - name: 取 aarch64 工具链（musl 优先，apt 兜底）
         run: |
           set -e
+          ok=0
           for u in \
             https://musl.cc/aarch64-linux-musl-cross.tgz \
             https://more.musl.cc/x86_64-linux-musl/aarch64-linux-musl-cross.tgz
           do
-            echo "== $u"
-            if curl -fsSL --retry 3 --max-time 300 -o tc.tgz "$u"; then
-              tar xzf tc.tgz && break
+            echo "== 尝试 $u"
+            if curl -fsSL --retry 2 --max-time 180 -o tc.tgz "$u" && tar xzf tc.tgz 2>/dev/null; then
+              if [ -x aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc ]; then
+                ok=1
+                echo "CC=aarch64-linux-musl-gcc" >> "$GITHUB_ENV"
+                echo "PATH=$PWD/aarch64-linux-musl-cross/bin:$PATH" >> "$GITHUB_ENV"
+                echo "TOOLCHAIN=musl.cc" >> "$GITHUB_ENV"
+                break
+              fi
             fi
+            rm -rf tc.tgz aarch64-linux-musl-cross
           done
-          test -x aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
+          if [ "$ok" != 1 ]; then
+            echo "musl.cc 不可用，改用 apt 的 aarch64-linux-gnu（同样是 -static，产物自包含）"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+            echo "CC=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN=apt-gnu" >> "$GITHUB_ENV"
+          fi
+          echo "工具链来源: $(grep TOOLCHAIN "$GITHUB_ENV")"
 
       - name: 交叉编译静态二进制
         run: |
           set -e
-          export PATH="$PWD/aarch64-linux-musl-cross/bin:$PATH"
+          echo "CC=$CC  ($TOOLCHAIN)"
           make -C src clean
-          make -C src CC=aarch64-linux-musl-gcc LDFLAGS=-static
+          make -C src CC="$CC" LDFLAGS=-static
           file src/oaf-lite
           # 必须是静态链接：设备上 musl 版本对得上，但静态能免掉整类 ABI 意外
           if file src/oaf-lite | grep -q 'dynamically linked'; then

@@ -33,6 +33,22 @@ for f in feature.cfg feature.bin feature.local.cfg; do
 	[ -f "$SRC/$f" ] && FILES="$FILES $SRC/$f"
 done
 
+# feature.local.cfg 是本项目自己的补充库（补官方私有库覆盖不到的 CDN 域名），
+# 跟 feature.cfg/bin 不是一回事：后者是买来的、不能进仓库，前者是我们写的。
+# 所以源目录里没有它时，回落到仓库内的 tools/feature.local.cfg —— 这样只要
+# 从 _ref 里拿官方库、补充库永远跟着仓库走，不会因为换机器而丢。
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case " $FILES " in
+*" feature.local.cfg "*)
+	;;
+*)
+	if [ -f "$SELF_DIR/feature.local.cfg" ]; then
+		FILES="$FILES $SELF_DIR/feature.local.cfg"
+		echo "→ feature.local.cfg 用仓库内置版本: $SELF_DIR/feature.local.cfg"
+	fi
+	;;
+esac
+
 if [ -z "$FILES" ]; then
 	echo "!! $SRC 里没有 feature.cfg / feature.bin" >&2
 	exit 1
