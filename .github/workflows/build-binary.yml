@@ -39,34 +39,57 @@ jobs:
           make -C src
           ./src/oaf-lite -v
 
-      - name: 取 aarch64 工具链（musl 优先，apt 兜底）
+      # ── 工具链 ─────────────────────────────────────────────────────────
+      # 顺序是「apt 优先，musl 兜底」，和最早的写法相反。原因：
+      #   1. apt 的 gcc-aarch64-linux-gnu 走 GitHub 自己的镜像，稳定；
+      #      musl.cc 经常连不上，之前 `--max-time 180 --retry 2` 让每次构建
+      #      白等 4 分半才 fallback（实测 curl (28) 133s × 2）。
+      #   2. 之前发布出去、在真机上跑通的那个 1000512 B 二进制，就是 apt 这条
+      #      路编出来的（musl.cc 当时同样失败），所以 apt 是验证过的主路径。
+      #   3. musl 工具链现在带 actions/cache，真有需要时也是秒级。
+      # apt 只解决「交叉编译器」；产物一律 -static，与 glibc/musl 无关。
+      - name: 缓存 musl 交叉工具链（兜底路径用）
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain/aarch64-linux-musl-cross
+          key: aarch64-linux-musl-cross-11.2.1-v1
+
+      - name: 安装 aarch64 交叉编译器
         run: |
           set -e
-          ok=0
-          for u in \
-            https://musl.cc/aarch64-linux-musl-cross.tgz \
-            https://more.musl.cc/x86_64-linux-musl/aarch64-linux-musl-cross.tgz
-          do
-            echo "== 尝试 $u"
-            if curl -fsSL --retry 2 --max-time 180 -o tc.tgz "$u" && tar xzf tc.tgz 2>/dev/null; then
-              if [ -x aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc ]; then
-                ok=1
-                echo "CC=aarch64-linux-musl-gcc" >> "$GITHUB_ENV"
-                echo "PATH=$PWD/aarch64-linux-musl-cross/bin:$PATH" >> "$GITHUB_ENV"
-                echo "TOOLCHAIN=musl.cc" >> "$GITHUB_ENV"
-                break
-              fi
-            fi
-            rm -rf tc.tgz aarch64-linux-musl-cross
-          done
-          if [ "$ok" != 1 ]; then
-            echo "musl.cc 不可用，改用 apt 的 aarch64-linux-gnu（同样是 -static，产物自包含）"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          if sudo apt-get update -qq &&
+             sudo apt-get install -y -qq gcc-aarch64-linux-gnu; then
             echo "CC=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
             echo "TOOLCHAIN=apt-gnu" >> "$GITHUB_ENV"
+            echo "工具链: apt gcc-aarch64-linux-gnu"
+            exit 0
           fi
-          echo "工具链来源: $(grep TOOLCHAIN "$GITHUB_ENV")"
+
+          # ── 兜底：musl.cc（缓存命中则完全不联网）──────────────────────
+          mkdir -p toolchain
+          if [ -x toolchain/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc ]; then
+            echo "musl 工具链缓存命中：$PWD/toolchain/aarch64-linux-musl-cross"
+          else
+            ok=0
+            for u in \
+              https://musl.cc/aarch64-linux-musl-cross.tgz \
+              https://more.musl.cc/x86_64-linux-musl/aarch64-linux-musl-cross.tgz
+            do
+              echo "== 尝试 $u"
+              # 连接超时 8s、总超时 90s：连不上就立刻换下一个，不再干等 3 分钟
+              if curl -fsSL --connect-timeout 8 --max-time 90 -o toolchain/tc.tgz "$u" &&
+                 tar xzf toolchain/tc.tgz -C toolchain 2>/dev/null &&
+                 [ -x toolchain/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc ]; then
+                ok=1; break
+              fi
+              rm -f toolchain/tc.tgz
+            done
+            [ "$ok" = 1 ] || { echo "!! 两种工具链都拿不到"; exit 1; }
+          fi
+          echo "CC=$PWD/toolchain/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=musl.cc" >> "$GITHUB_ENV"
+          echo "工具链: musl.cc"
 
       - name: 交叉编译静态二进制
         run: |
