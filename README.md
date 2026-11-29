@@ -10,9 +10,9 @@
 
 ```
 luci-app-oaf-lite/
-├── Makefile                        # 包定义（luci.mk）
+├── Makefile                        # 包定义（package.mk 显式装配）
 ├── src/                            # C 采样器 → /usr/bin/oaf-lite
-│   ├── Makefile                    # all / install / selftest / clean
+│   ├── Makefile                    # all / compile / install / selftest / clean
 │   ├── oaf_lite.c                  # 主程序
 │   ├── acct.c                      # 流量记账（conntrack 差分）
 │   ├── probe.c                     # 首包采样（TLS/HTTP/QUIC/DNS）
@@ -38,7 +38,9 @@ luci-app-oaf-lite/
     └── usr/share/oaf_status/{vendors.json,i18n-base64/}
 ```
 
-装配全交给 `feeds/luci/luci.mk`：它会把 `luasrc/` 铺到 `$(LUCI_LIBRARYDIR)`、`htdocs/` 铺到 `/www`、`root/` 原样铺到根、`src/` 走 `make clean compile install` 编出二进制再打进包。
+装配用 `package.mk` 显式写死，不依赖 `feeds/luci/luci.mk` 的自动铺层：`Build/Prepare` 把 `src/` 摊到 `$(PKG_BUILD_DIR)`，`Build/Compile` 调 `src/Makefile` 的 `all`，`Package/install` 逐条 `$(CP)` 落 `htdocs/`→`/www`、`luasrc/`→`/usr/lib/lua/luci`、`root/`→`/`。
+
+> 为什么不用 luci.mk：它对 `src/` 的约定是 `make clean compile`（不是 `make all`），还要求 `feeds/luci` 已装、`LUCI_*` 变量齐全。约定对不上的报错会发生在编译 40 分钟之后。`package.mk` 的写法是从 ponwrt（`61555012/Actions-OpenWrt-ponwrt`）里实际编过、刷过机的同名包照搬的。
 
 ---
 
@@ -112,7 +114,7 @@ po2lmo oaf_status.zh-cn.po oaf_status.zh-cn.lmo
 
 | 文件 | 改动 | 原因 |
 |---|---|---|
-| `src/Makefile` | 新增 `install` 目标 | `luci.mk` 的 `Build/Install/Default` 靠 `make install` 收二进制 |
+| `src/Makefile` | 新增 `compile` + `install` 目标 | `luci.mk` 走 `make clean compile`、`Build/Install` 走 `make install`；两个都补上，两条路线都不挑 |
 | `src/Makefile` | `selftest` 的特征库路径改成 `FEATURE_CFG` 变量 | 原版写死 `../files/etc/fwxd/feature.cfg`，那是 ponwrt 的叠加层路径 |
 | 全部文件 | 从 `files/` 叠加层移进包内 | 独立仓库没有叠加层 |
 | `po/` | 不放，改放预编译 lmo | i18n 域名不一致（见上） |
@@ -161,6 +163,10 @@ option feature '/etc/fwxd/feature.cfg'
 ```
 
 没有特征库也能跑：`probe.c` 会退化到端口猜测（443→TLS、80→HTTP、53→DNS），应用名识别率明显下降，但字节/包数统计不受影响。
+
+> **2026-11-29 修正**：原版 `oaf_lite.c` 在 `feature_load()` 失败时直接 `return 1`，`/etc/init.d/oaf-lite` 也无条件 `return 1` —— 也就是「没有特征库 = 守护进程根本不起」。这与上面那句「没有特征库也能跑」矛盾。现在两处都改成只告警、带空规则集启动，所有流落到 `OTHER`。原因很实际：ponwrt 源码树并不带 `/etc/fwxd/feature.cfg`，自包含安装必然踩到。
+
+> **不要**把 OAF 的 `feature.cfg` 提交进本仓库：文件头写明是私有特征库，仅限购买者个人使用、禁止公开或随固件分发。
 
 要重新生成 `src/Makefile` 的 selftest 数据，得先有 `feature.cfg`，否则 `make selftest` 会报找不到文件。
 

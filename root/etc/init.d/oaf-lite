@@ -15,10 +15,11 @@ start_service() {
 	config_get hnat     main hnat_aggr "0"
 
 	[ -f "$feature" ] || feature="/etc/fwxd/feature.bin"
-	[ -f "$feature" ] || {
-		logger -t oaf-lite "feature library missing, daemon not started"
-		return 1
-	}
+	# 特征库缺失只影响「应用名」，不影响流量记账：采样器会带着空规则集启动，
+	# 所有流落到 OTHER。要恢复应用识别就把 OAF 正文特征库放到
+	# /etc/fwxd/feature.cfg（或改 uci oaf-lite.main.feature）后重启本服务。
+	[ -f "$feature" ] || logger -t oaf-lite \
+		"feature library missing ($feature), app names will be OTHER"
 	[ "$hnat" = "1" ] && backend="hnat-aggr"
 	[ "$backend" = "auto" ] && backend="conntrack"
 
