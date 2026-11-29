@@ -1063,6 +1063,7 @@ static void wifi_reconcile(time_t now)
 {
     static time_t last_log;
     uint64_t need_up = 0, need_down = 0, bud_up = 0, bud_down = 0;
+    uint64_t ct_up = 0, ct_down = 0, tot_up = 0, tot_down = 0;
     double sc_up = 1.0, sc_down = 1.0;
     int i, touched = 0;
 
@@ -1075,7 +1076,11 @@ static void wifi_reconcile(time_t now)
         uint64_t su = 0, sd = 0;
 
         c->recon_up = c->recon_down = 0;
+        /* 本拍 conntrack 已经记进去的量。必须在 wifi_take() 之前累加，
+         * 否则非 WiFi 客户端（有线 PC）漏出预算计算。 */
+        ct_up += c->tick_up;   ct_down += c->tick_down;
         if (!wifi_take(c->mac, &su, &sd)) continue;
+        tot_up += su;          tot_down += sd;
         c->is_wifi = 1;
         c->sta_up += su;
         c->sta_down += sd;
@@ -1085,8 +1090,17 @@ static void wifi_reconcile(time_t now)
     }
     if (!need_up && !need_down) return;
 
-    if (need_down > bud_down) sc_down = need_down ? (double)bud_down / (double)need_down : 0.0;
-    if (need_up   > bud_up)   sc_up   = need_up   ? (double)bud_up   / (double)need_up   : 0.0;
+    /* WAN 增量里已经包含了 conntrack 这一拍记进去的部分（conntrack 记的
+     * 就是同一条 WAN 链路上的字节）。预算必须先把这部分扣掉，否则上限
+     * 变成「conntrack + WAN」，客户端合计能冲到 WAN 的两倍 —— 实测两台
+     * 手机各自跑完测速，两台合计 2063 MB 而 WAN 只有 1153 MB 就是这个
+     * 原因。扣完之后恒有：本拍总记账 ≤ WAN 增量。 */
+    {
+        uint64_t av_up = bud_up   > ct_up   ? bud_up   - ct_up   : 0;
+        uint64_t av_down = bud_down > ct_down ? bud_down - ct_down : 0;
+        if (need_down > av_down) sc_down = need_down ? (double)av_down / (double)need_down : 0.0;
+        if (need_up   > av_up)   sc_up   = need_up   ? (double)av_up   / (double)need_up   : 0.0;
+    }
 
     /* 第二遍：按比例补记 */
     for (i = 0; i < G.n_clients; i++) {
@@ -1103,8 +1117,15 @@ static void wifi_reconcile(time_t now)
 
     if ((sc_up < 0.999 || sc_down < 0.999) && now - last_log >= 60) {
         last_log = now;
-        ol_log("wifi: %d station(s) topped up, WAN budget capped down=%.0f%% up=%.0f%%",
-               touched, sc_down * 100.0, sc_up * 100.0);
+        /* 把三方数字一起打出来，下次怀疑「多记/少记」时不用再上机采一遍：
+         * hw = 硬件增量，ct = conntrack 本拍已记，wan = WAN 口增量。
+         * 健康状态是 hw ≈ wan，ct ≤ wan。 */
+        ol_log("wifi: %d station(s) topped up, capped down=%.0f%% up=%.0f%% "
+               "(hw %llu/%llu ct %llu/%llu wan %llu/%llu MB down/up)",
+               touched, sc_down * 100.0, sc_up * 100.0,
+               (unsigned long long)(tot_down >> 20), (unsigned long long)(tot_up >> 20),
+               (unsigned long long)(ct_down >> 20),  (unsigned long long)(ct_up >> 20),
+               (unsigned long long)(bud_down >> 20), (unsigned long long)(bud_up >> 20));
     }
 }
 
