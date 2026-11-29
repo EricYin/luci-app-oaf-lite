@@ -31,27 +31,33 @@ if [ ! -d "$SRC" ]; then
 	exit 1
 fi
 
+# 文件清单按「换行」分隔，不按空格拼串：本项目的源码路径本身带空格
+# （`D:\WorkBuddy AI-DEV\...`），用 `FILES="$FILES $f"` 再 `for f in $FILES`
+# 会被拆成 `WorkBuddy` / `AI-DEV/...` 两段，scp 直接报 No such file。
 FILES=""
-for f in feature.cfg feature.bin feature.local.cfg; do
-	[ -f "$SRC/$f" ] && FILES="$FILES $SRC/$f"
-done
+add_file() {
+	FILES="$FILES
+$1"
+}
+
+if [ -f "$SRC/feature.cfg" ]; then add_file "$SRC/feature.cfg"; fi
+if [ -f "$SRC/feature.bin" ]; then add_file "$SRC/feature.bin"; fi
 
 # feature.local.cfg 是本项目自己的补充库（补官方私有库覆盖不到的 CDN 域名），
 # 跟 feature.cfg/bin 不是一回事：后者是买来的、不能进仓库，前者是我们写的。
-# 所以源目录里没有它时，回落到包里的 root/etc/fwxd/feature.local.cfg —— 这份
-# 是随固件一起装的（Makefile 的 (d) 段铺 root/ 树），正常情况下设备上已经有；
-# 这里再推一遍是为了固件升级后版本对齐，不是缺文件才需要。
+#
+# 优先级：包里那份（root/etc/fwxd/，随固件装、跟着本仓库演进）> 源目录里那份。
+# 反过来会踩坑：_ref/ponwrt/files/etc/fwxd/ 是参考拷贝，长期停在旧版本，
+# 2026-11-30 就因为这个把 7536 字节的旧版推上去了，新加的 #class 段一条没生效。
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-case " $FILES " in
-*" feature.local.cfg "*)
-	;;
-*)
-	if [ -f "$SELF_DIR/../root/etc/fwxd/feature.local.cfg" ]; then
-		FILES="$FILES $SELF_DIR/../root/etc/fwxd/feature.local.cfg"
-		echo "→ feature.local.cfg 用包内置版本: $SELF_DIR/../root/etc/fwxd/feature.local.cfg"
-	fi
-	;;
-esac
+PKG_LOCAL="$SELF_DIR/../root/etc/fwxd/feature.local.cfg"
+if [ -f "$PKG_LOCAL" ]; then
+	add_file "$PKG_LOCAL"
+	echo "→ feature.local.cfg 用包内置版本（当前版本，优先于源目录里的旧拷贝）"
+elif [ -f "$SRC/feature.local.cfg" ]; then
+	add_file "$SRC/feature.local.cfg"
+	echo "→ feature.local.cfg 用源目录版本（包里没有这份）"
+fi
 
 if [ -z "$FILES" ]; then
 	echo "!! $SRC 里没有 feature.cfg / feature.bin" >&2
@@ -91,11 +97,16 @@ run_scp() {
 echo "==> 目标 $USER@$HOST:/etc/fwxd/"
 run_ssh 'mkdir -p /etc/fwxd'
 
+# 只按换行切分（FILES 里每条前面都带一个换行），空格算路径的一部分
+OLDIFS=$IFS
+IFS='
+'
 for f in $FILES; do
+	[ -n "$f" ] || continue
 	echo "    推 $(basename "$f")"
-	# shellcheck disable=SC2086
 	run_scp "$f" "$USER@$HOST:/etc/fwxd/$(basename "$f")"
 done
+IFS=$OLDIFS
 
 echo "==> 重启 oaf-lite"
 run_ssh '/etc/init.d/oaf-lite restart >/dev/null 2>&1; sleep 10
