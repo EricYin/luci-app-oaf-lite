@@ -53,7 +53,7 @@ luci-app-oaf-lite/
 # ╚══════════════════════════════════════════════════════════════════════╝
 BLOCK_02_OAF_LITE_ENABLE=true
 if [ "$BLOCK_02_OAF_LITE_ENABLE" = "true" ]; then
-  clone https://github.com/<你的账号>/luci-app-oaf-lite "$PKG_DIR/luci-app-oaf-lite" main
+  clone https://github.com/xxosdev/luci-app-oaf-lite "$PKG_DIR/luci-app-oaf-lite" main
 fi
 ```
 
@@ -65,7 +65,7 @@ CONFIG_PACKAGE_luci-app-oaf-lite=y
 
 ---
 
-## 构建期容易踩的两个坑
+## 构建期容易踩的三个坑
 
 ### 1. `htdocs/cgi-bin/oaf_live` 丢执行位
 
@@ -77,7 +77,22 @@ CONFIG_PACKAGE_luci-app-oaf-lite=y
 git ls-files -s htdocs/cgi-bin/oaf_live     # 应为 100755
 ```
 
-### 2. i18n 域名和包名不一致
+### 2. 文本文件必须是 LF（CRLF 会直接搞坏包）
+
+上游是在 Windows 上检出/打包的，`core.autocrlf=true` 会给所有文本文件加 `\r\n`。后果：
+
+- `#!/bin/sh\r` → 设备上 `/bin/sh: bad interpreter: No such file or directory`
+- Makefile 的 recipe 行尾带 `\r` → `make: /bin/sh: not found` 或命令名后面多一个怪字符
+- `.lua` 文件带 `\r` → Lua 语法还能过，但字符串/正则里会多字符
+
+本仓库已加 `.gitattributes`（`* text=auto eol=lf`，`*.png` / `*.lmo` 标为 binary），
+并在首次提交前把 603 个文件全量转过 LF。**以后改文件如果又出现 CRLF，先查编辑器设置。**
+
+```sh
+grep -rlc $'\r' --include='*.sh' --include='*.lua' --include='Makefile' .   # 应为空
+```
+
+### 3. i18n 域名和包名不一致
 
 代码里翻译域名是 `oaf_status`（`luci.i18n.loadc("oaf_status")`），而 `luci.mk` 按包名推出的域名是 `oaf-lite`。放 `po/` 目录会生成 `oaf-lite.zh-cn.lmo`，页面找不到翻译，全变英文。
 
@@ -161,3 +176,12 @@ option feature '/etc/fwxd/feature.cfg'
 - `/etc/fwxd/feature.cfg`、`feature.bin` —— OAF 项目的特征库，上游未声明许可
 
 所以这个仓库**建议先建私有用**，等确认图标来源后再决定是否公开。
+
+---
+
+## 已验证（2026-11-29）
+
+- 推送到 https://github.com/xxosdev/luci-app-oaf-lite（main 分支，603 文件）
+- 匿名访问 OK（`raw.githubusercontent.com` 返回 200）→ 构建仓库可以不带令牌直接 clone
+- 索引行尾：文本 LF、`.png`/`.lmo` 标 binary；四个可执行文件 100755
+- ⚠️ 未经交叉编译验证：本机没有 gcc/OpenWrt 工具链，`src/*.c` 只做过静态核对（未改动上游代码）
