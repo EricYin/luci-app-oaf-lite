@@ -372,6 +372,91 @@ static client_t *client_get(const char *mac, int create)
     return &G.clients[G.n_clients++];
 }
 
+/* 把当天已经记下的每终端总量从 day 文件里接回来。
+ *
+ * 「今日流量」只在跨天时清零（acct_roll_day），但客户端结构体在内存里，
+ * 进程一重启就从 0 开始 —— 用户看到的是每台机的今日流量突然归零，然后
+ * 从零重新涨。这跟「记得不准」是同一类观感问题，而且很容易撞上：改个
+ * 配置、装个包、重启一次服务都会触发。
+ *
+ * day/<日期>.json 里本来就存着每台机的 day_up / day_down（随全量快照
+ * 每 10 秒落盘一次），启动时读回来接着加。只会读进**刚清零**的结构体，
+ * 所以反复重启不会叠账；代价是丢掉最后一次落盘之后的那 10 秒，比整天
+ * 归零好得多。
+ *
+ * 只恢复总量，不恢复 hours[] 分段：分段的解析要多一层数组状态机，而它
+ * 影响的是柱状图里重启前那几个小时的高度，不值得为它引入更多出错面。 */
+static void day_restore(void)
+{
+    char path[300], date[32];
+    FILE *f;
+    char *buf = NULL;
+    long sz;
+    char *p;
+    int n = 0;
+
+    ol_localdate("%Y-%m-%d", G.now, date, sizeof(date));
+    snprintf(path, sizeof(path), "%s/day/%s.json", G.dir, date);
+    f = fopen(path, "rb");
+    if (!f) return;                       /* 全新安装/刚过零点：没什么可恢复 */
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 ||
+        sz > (4L << 20) || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+    buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return;
+    }
+    buf[sz] = '\0';
+    fclose(f);
+
+    /* 客户端条目长这样：{"mac":"AA:BB:..","day_up":N,"day_down":N,"hours":[...]}
+     * 后面 apps 段里的 key 是 "aa:bb:..":[...] （不是 "mac":"），所以只
+     * 认 "mac":" 不会误伤。 */
+    p = strstr(buf, "\"clients\":[");
+    while (p && (p = strstr(p, "\"mac\":\"")) != NULL) {
+        char mac[32];
+        char *q, *lim;
+        uint64_t up = 0, down = 0;
+        size_t i = 0;
+
+        p += 7;                            /* 跳过 "mac":" */
+        while (*p && *p != '"' && i < sizeof(mac) - 1) mac[i++] = *p++;
+        mac[i] = '\0';
+        if (!mac[0]) break;
+
+        /* 本条的边界：下一个 "mac":" 之前。避免把后面条目的数字读进来 */
+        lim = strstr(p, "\"mac\":\"");
+        if (!lim) lim = buf + sz;
+        q = strstr(p, "\"day_down\":");
+        if (q && q < lim) down = strtoull(q + 11, NULL, 10);
+        q = strstr(p, "\"day_up\":");
+        if (q && q < lim) up = strtoull(q + 9, NULL, 10);
+
+        if (up || down) {
+            client_t *c = client_get(mac, 1);
+            if (c) {
+                c->up += up;
+                c->down += down;
+                G.total_up += up;
+                G.total_down += down;
+                n++;
+            }
+        }
+        p = lim;
+    }
+    free(buf);
+    if (n)
+        ol_log("acct: restored today's totals for %d client(s) from day/%s.json "
+               "(%llu/%llu MB down/up)", n, date,
+               (unsigned long long)(G.total_down >> 20),
+               (unsigned long long)(G.total_up >> 20));
+}
+
 /* Publish the address a device actually uses. DHCP leases are the most
  * trustworthy, then ARP, then the OAF kernel's af_client table. Without this
  * the list page's IP column was always blank (ipmac_put only filled the
@@ -2385,6 +2470,11 @@ int acct_init(void)
      * conntrack 记录。顺序反了的话，被当 baseline 接管的长连接要等到下一轮
      * 快照才有机会做晚绑定，白丢一个采样周期。 */
     acct_state_load();
+    /* 接着把「今天」已经记下的每终端总量捞回来。必须在 acct_seed_baseline()
+     * 之前 —— 接管现存 conntrack 记录时不会产生字节增量，放在后面也不会
+     * 错，但放在前面能保证第一次写 users.json 就已经是接回来的数，页面
+     * 不会闪一下 0。 */
+    day_restore();
     acct_seed_baseline();
     /* per-station 对账的基线：站点计数在这里取第一次读数（只当基线，增量
      * 丢掉），WAN 计数同理。不预热的话第一拍没有预算，会把开机那一刻的
