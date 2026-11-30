@@ -1628,12 +1628,14 @@
 
 		function render(d) {
 			var box = document.getElementById('oaf_offload_note');
+			var ref = document.getElementById('oaf_wan_ref');
 			// 本段脚本在正文之前执行，body 还没解析完时元素取不到，等它一下
-			if (!box && d && waited++ < 40) {
+			// （#oaf_wan_ref 在页面最底部，比 #oaf_offload_note 更晚出现）
+			if ((!box || !ref) && d && waited++ < 40) {
 				setTimeout(function () { render(d); }, 50);
 				return;
 			}
-			if (!box || !d) return;
+			if (!d) return;
 			var warn = [];
 			if (Number(d.stats_reliable) === 0) {
 				warn.push('<b>硬件加速（PPE）正在接管转发</b>：当前表项 '
@@ -1645,23 +1647,28 @@
 				warn.push('特征库未安装（应为 <code>/etc/fwxd/feature.cfg</code>），'
 					+ '所有应用都会归到「未识别」。');
 			}
-			var html = '';
-			if (warn.length) {
-				html += '<div style="border-left:3px solid #BA7517;'
-					+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 14px;'
-					+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
-					+ warn.join('<br>') + '</div>';
+			if (box) {
+				if (warn.length) {
+					box.innerHTML = '<div style="border-left:3px solid #BA7517;'
+						+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 14px;'
+						+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
+						+ warn.join('<br>') + '</div>';
+					box.style.display = '';
+				} else {
+					box.style.display = 'none';
+				}
 			}
-			// WAN 累计是整机口径的交叉参考，跟上面的警告无关，单独一块小字常显
-			if (d.wan_if) {
-				html += '<div style="margin:0 0 14px;font-size:12px;color:#999;line-height:1.6;">'
-					+ 'WAN（' + d.wan_if + '）累计 ↓ ' + fmt(d.wan_rx)
-					+ ' / ↑ ' + fmt(d.wan_tx)
-					+ '　本次开机以来，MAC 层计数，不受硬件卸载影响</div>';
+			// WAN 累计是整机口径的交叉参考，跟上面的警告无关，放页面底部小字常显
+			if (ref) {
+				if (d.wan_if) {
+					ref.innerHTML = 'WAN（' + d.wan_if + '）累计 ↓ ' + fmt(d.wan_rx)
+						+ ' / ↑ ' + fmt(d.wan_tx)
+						+ '　本次开机以来，MAC 层计数，不受硬件卸载影响';
+					ref.style.display = '';
+				} else {
+					ref.style.display = 'none';
+				}
 			}
-			if (!html) { box.style.display = 'none'; return; }
-			box.innerHTML = html;
-			box.style.display = '';
 		}
 
 		try {
@@ -1874,6 +1881,9 @@
 					</table>
 				</div>
 			<div id="visit_pagination" style="margin-top: 20px;"></div>
+
+			<div id="oaf_wan_ref" style="display: none; margin-top: 16px; padding-top: 10px;
+				text-align: center; font-size: 12px; color: #999; line-height: 1.6;"></div>
 		</div>
 	</div>
 </div>
