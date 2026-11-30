@@ -208,8 +208,16 @@ const char *acct_mac_for_ip(const char *ip)
     return NULL;
 }
 
-static void dns_put_at(const char *ip, const char *host, time_t at)
+/* ppe.c 的回调：PPE 表项两头只有一侧是 LAN 客户端，要它来判定。
+ * 走 ipmac 表查（ARP + /proc/net/af_client 刷新），不猜网段 ——
+ * 本机同时存在 192.168.13.0/24 和 192.168.10.0/24 两个 LAN 段。 */
+static int is_client_ip(const char *ip)
 {
+    const char *mac = acct_mac_for_ip(ip);
+    return mac && *mac;
+}
+
+static void dns_put_at(const char *ip, const char *host, time_t at){
     char key[46];
     uint32_t i, start;
     if (!ip || !*ip || !host || !*host) return;
@@ -1067,23 +1075,35 @@ static void wifi_reconcile(time_t now)
     double sc_up = 1.0, sc_down = 1.0;
     int i, touched = 0;
 
-    if (wifi_poll() < 0) return;
+    if (wifi_poll() < 0) { /* 没有无线接口也要继续跑 PPE 那一路 */ }
+    /* PPE 每流表项：有线终端的真实字节只在这里（conntrack 被硬件卸载冻住）。 */
+    ppe_poll();
     wan_delta(&bud_up, &bud_down);
 
     /* 第一遍：算缺口，顺便把硬件累计值存起来备查 */
     for (i = 0; i < G.n_clients; i++) {
         client_t *c = &G.clients[i];
-        uint64_t su = 0, sd = 0;
+        uint64_t su = 0, sd = 0, pu = 0, pd = 0;
 
         c->recon_up = c->recon_down = 0;
         /* 本拍 conntrack 已经记进去的量。必须在 wifi_take() 之前累加，
          * 否则非 WiFi 客户端（有线 PC）漏出预算计算。 */
         ct_up += c->tick_up;   ct_down += c->tick_down;
-        if (!wifi_take(c->mac, &su, &sd)) continue;
+        if (wifi_take(c->mac, &su, &sd)) {
+            c->is_wifi = 1;
+            c->sta_up += su;
+            c->sta_down += sd;
+        }
+        /* 有线终端：PPE 表项增量。WiFi 流在 PPE 里 etype=00c1、bytes 恒 0，
+         * 所以两路互不重叠；同方向取较大值，避免万一重叠时记两遍。 */
+        if (c->ip[0] && ppe_take(c->ip, &pu, &pd)) {
+            c->ppe_up += pu;
+            c->ppe_down += pd;
+            if (pu > su) su = pu;
+            if (pd > sd) sd = pd;
+        }
+        if (!su && !sd) continue;
         tot_up += su;          tot_down += sd;
-        c->is_wifi = 1;
-        c->sta_up += su;
-        c->sta_down += sd;
         if (su > c->tick_up)   { c->recon_up   = su - c->tick_up;   need_up   += c->recon_up; }
         if (sd > c->tick_down) { c->recon_down = sd - c->tick_down; need_down += c->recon_down; }
         if (c->recon_up || c->recon_down) touched++;
@@ -2186,6 +2206,11 @@ int acct_init(void)
     gw_detect(G.lan_if);
     if (gw_ip4[0]) ol_log("acct: LAN gateway %s (%s), local traffic excluded",
                           gw_ip4, G.lan_if);
+    /* PPE 每流计数的回调先装上；真正第一拍读数放到下面和 wifi/wan 一起预热
+     * —— 必须等 acct_refresh_macs() 把 ipmac 表填好，否则 ppe_poll() 认不出
+     * 哪个 IP 是客户端，等于没建基线，下一次扫描会把现存表项的累计值整份
+     * 当成新流量吐出来。 */
+    ppe_is_client_ip = is_client_ip;
     acct_refresh_macs();
     /* 先把上次进程留下的「远端 IP -> 域名 / 应用」表捞回来，再接管现存的
      * conntrack 记录。顺序反了的话，被当 baseline 接管的长连接要等到下一轮
@@ -2200,6 +2225,18 @@ int acct_init(void)
         wifi_poll();
         wan_delta(&wu, &wd);
         (void)wu; (void)wd;
+        /* PPE 表项的第一拍同样只当基线：有表项就说明这一路可用，
+         * 没有就静默降级回纯 conntrack（有线会被卸载冻住，刷日志说明白）。 */
+        ppe_poll();
+        if (ppe_ready()) {
+            ol_log("acct: PPE per-flow counters on (%s, %d entries, primed); "
+                   "wired clients use hardware bytes",
+                   "/sys/kernel/debug/ppe/entries", ppe_entry_count());
+        } else {
+            ol_log("acct: PPE entries unavailable (%s), wired clients fall back to "
+                   "conntrack — offloaded flows will look frozen",
+                   "/sys/kernel/debug/ppe/entries");
+        }
     }
     acct_write_meta();
     ol_log("acct: init backend=%d (%s), %d clients", G.backend,

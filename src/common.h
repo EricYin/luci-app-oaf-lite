@@ -147,6 +147,8 @@ typedef struct {
     uint64_t tick_up, tick_down;
     uint64_t recon_up, recon_down;
     uint64_t sta_up, sta_down;
+    /* PPE 每流硬件的累计值（有线终端走这里，见 ppe.c），同样只用于自检 */
+    uint64_t ppe_up, ppe_down;
     int      is_wifi;
 } client_t;
 
@@ -256,5 +258,19 @@ int  wifi_poll(void);       /* 扫一拍；<0 表示不可用 */
 int  wifi_take(const char *mac, uint64_t *up, uint64_t *down);
 int  wifi_ready(void);
 int  wifi_station_count(void);
+
+/* ---- ppe.c：PPE 每流硬件字节计数（有线 / 直通流）-----------------------
+ * conntrack 的 bytes= 在 PPE 接管之后就冻住了：实测有线机跑 900 Mbps
+ * 下载，/proc/net/nf_conntrack 里那条流 16 秒只涨了 120 KB，而
+ * /sys/kernel/debug/ppe/entries 里对应表项的 bytes= 是按 MB 在涨的。
+ * 所以有线的每终端流量必须从 PPE 表项取，page 上的数字才会动。
+ * 只对 etype=8002/8008 这类 CPU 直通流有效；WiFi 流走 WED（etype=00c1），
+ * 表项 bytes 恒 0，那部分仍由 wifi.c 的 per-station 计数负责。 */
+int  ppe_poll(void);        /* 扫一拍 entries；1 = 本次读到了表项 */
+int  ppe_take(const char *ip, uint64_t *up, uint64_t *down);
+int  ppe_ready(void);
+int  ppe_entry_count(void);
+/* acct.c 注入：判断某个 IP 是否本机 LAN 客户端（PPE 表项两头只有一侧是）。 */
+extern int (*ppe_is_client_ip)(const char *ip);
 
 #endif /* OAF_LITE_COMMON_H */
