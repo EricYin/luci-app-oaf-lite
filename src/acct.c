@@ -372,6 +372,182 @@ static client_t *client_get(const char *mac, int create)
     return &G.clients[G.n_clients++];
 }
 
+/* app_get() 定义在下面（应用槽是懒分配的），这里恢复 apps 段要先用。 */
+static int app_get(client_t *c, int id);
+
+/* buf 里那个 key 是不是一个 MAC。
+ *
+ * 光看「"key":[」这个形状不够：应用对象里还有个 "s":[ 的访问分段数组，会被
+ * 当成一台叫 "s" 的终端，凭空 client_get() 出一台幽灵设备挂在页面上。卡一下
+ * MAC 的字面形状最省事，也不会漏掉真终端。 */
+static int day_mac_key(const char *k)
+{
+    int i;
+    if (strlen(k) != 17) return 0;
+    for (i = 0; i < 17; i++) {
+        if (i % 3 == 2) { if (k[i] != ':') return 0; }
+        else if (!isxdigit((unsigned char)k[i])) return 0;
+    }
+    return 1;
+}
+
+/* 读一段 {"up":N,"down":N}：p 指向 '{'，返回 '}' 之后的位置。
+ * 只在这一个对象内找 key（e 是括号配平出来的边界），不会串到隔壁去。 */
+static char *day_pair(char *p, char *lim, uint64_t *up, uint64_t *down)
+{
+    char *e = p, *t;
+    int d = 0;
+    while (e < lim) {
+        if (*e == '{') d++;
+        else if (*e == '}' && --d == 0) { e++; break; }
+        e++;
+    }
+    t = strstr(p, "\"up\":");   if (t && t < e) *up   = strtoull(t + 5, NULL, 10);
+    t = strstr(p, "\"down\":"); if (t && t < e) *down = strtoull(t + 7, NULL, 10);
+    return e;
+}
+
+/* 把 day 文件里的 apps 段接回来：
+ *   "apps":{"aa:bb:..":[{"id":1,"up":N,"down":N,"ft":N,"lt":N,"vb":N,
+ *                        "a":{"9":1234},"s":[{"id":1,"ft":N,"lt":N}]},..]}
+ *
+ * 为什么非得补这一段：只接回每台机的 up/down、apps[] 却留空的话，重启后
+ * 页面上「今日应用占比」就成了 几十 MB / 几十 GB = 0.1%。实测新流量照常
+ * 归因（60 秒窗口里 96% 的新字节进了应用表），纯粹是**存量字节的应用分布**
+ * 没接回来 —— 但观感上跟「应用统计坏了」没区别，而且每次重启都要重新攒
+ * 一整天才能看到真实比例。 */
+static int day_restore_apps(char *buf, long sz)
+{
+    char *end = buf + sz, *base, *lim, *p;
+    int nc = 0;
+
+    base = strstr(buf, "\"apps\":{");
+    if (!base) return 0;
+    base += 8;
+    /* 后面紧跟顶层 "active":{...}，也是 {mac:[...]} 的形状，只是元素只有
+     * {id,ft,lt} 没有字节。截在这儿，别把 active 的条目当累计值累一遍。 */
+    lim = strstr(base, "\"active\":{");
+    if (!lim || lim > end) lim = end;
+
+    p = base;
+    while (p < lim) {
+        char mac[24];
+        char *q, *a;
+        size_t i = 0;
+        client_t *c;
+
+        q = (char *)memchr(p, '"', (size_t)(lim - p));
+        if (!q) break;
+        q++;
+        while (q < lim && *q != '"' && i < sizeof(mac) - 1) mac[i++] = *q++;
+        mac[i] = '\0';
+        if (q >= lim) break;
+        if (!(q + 2 < lim && q[1] == ':' && q[2] == '[' && day_mac_key(mac))) {
+            p = q + 1;                      /* 不是终端 key，继续往后找 */
+            continue;
+        }
+
+        c = client_get(mac, 1);
+        a = q + 3;
+        while (c && a < lim) {
+            char *oe;
+            int id = -1;
+            uint64_t up = 0, down = 0, vb = 0;
+            time_t ft = 0, lt = 0;
+            char *t;
+            int ai;
+
+            while (a < lim && (*a == ',' || *a == ' ' || *a == '\n' ||
+                               *a == '\r' || *a == '\t')) a++;
+            if (a >= lim || *a != '{') break;          /* ']' = 这台机结束 */
+
+            /* 本条的边界靠括号配平："a" / "s" 里还有嵌套，不能用 strchr('}')。 */
+            oe = a;
+            {
+                int d = 0;
+                while (oe < lim) {
+                    if (*oe == '{') d++;
+                    else if (*oe == '}' && --d == 0) { oe++; break; }
+                    oe++;
+                }
+            }
+
+            /* 字段顺序由 write_day() 固定：id,up,down,ft,lt,vb,a,s。
+             * 所以每个 key 的第一次出现就是应用级那个（"s" 里的 ft/lt 在后）。 */
+            t = strstr(a, "\"id\":");   if (t && t < oe) id   = (int)strtol(t + 5, NULL, 10);
+            t = strstr(a, "\"up\":");   if (t && t < oe) up   = strtoull(t + 5, NULL, 10);
+            t = strstr(a, "\"down\":"); if (t && t < oe) down = strtoull(t + 7, NULL, 10);
+            t = strstr(a, "\"ft\":");   if (t && t < oe) ft   = (time_t)strtoull(t + 5, NULL, 10);
+            t = strstr(a, "\"lt\":");   if (t && t < oe) lt   = (time_t)strtoull(t + 5, NULL, 10);
+            t = strstr(a, "\"vb\":");   if (t && t < oe) vb   = strtoull(t + 5, NULL, 10);
+
+            ai = (id >= 0) ? app_get(c, id) : -1;
+            if (ai >= 0) {
+                app_stat_t *ap = &c->apps[ai];
+                ap->up += up;
+                ap->down += down;
+                ap->valid_bytes += vb;
+                if (ft > 0 && (ap->first_ts == 0 || ft < ap->first_ts))
+                    ap->first_ts = ft;
+                if (lt > ap->last_ts) ap->last_ts = lt;
+
+                /* 逐小时活跃秒数：{"9":1234,...} */
+                t = strstr(a, "\"a\":{");
+                if (t && t < oe) {
+                    char *h = t + 5;
+                    while (h < oe && *h != '}') {
+                        int hh;
+                        while (h < oe && (*h == ',' || *h == ' ')) h++;
+                        if (*h != '"') break;
+                        hh = (int)strtol(h + 1, NULL, 10);
+                        while (h < oe && *h != ':') h++;
+                        if (h >= oe) break;
+                        if (hh >= 0 && hh < 24)
+                            ap->active[hh] += strtod(h + 1, NULL);
+                        while (h < oe && *h != ',' && *h != '}') h++;
+                    }
+                }
+
+                /* 离散访问段。文件里是「最新在前」（emit_app_segs 倒着写），
+                 * 内存里的 segs[] 是「最旧在前」，所以先读出来再倒着放，
+                 * 否则 30 天访问历史里每次重启都会把当天的顺序翻一遍。 */
+                t = strstr(a, "\"s\":[");
+                if (t && t < oe) {
+                    visit_seg_t tmp[OL_MAX_APP_SEGS];
+                    int nt = 0, k;
+                    char *h = t + 5;
+                    while (h < oe && *h != ']' && nt < OL_MAX_APP_SEGS) {
+                        char *fe = h, *u, *v;
+                        int d = 0;
+                        while (fe < oe) {
+                            if (*fe == '{') d++;
+                            else if (*fe == '}' && --d == 0) { fe++; break; }
+                            fe++;
+                        }
+                        while (h < fe && *h != '{') h++;
+                        u = strstr(h, "\"ft\":");
+                        v = strstr(h, "\"lt\":");
+                        if (u && u < fe && v && v < fe) {
+                            tmp[nt].ft = (time_t)strtoull(u + 5, NULL, 10);
+                            tmp[nt].lt = (time_t)strtoull(v + 5, NULL, 10);
+                            if (tmp[nt].lt > tmp[nt].ft) nt++;
+                        }
+                        h = fe;
+                    }
+                    for (k = nt - 1; k >= 0; k--) {
+                        if (ap->n_segs >= OL_MAX_APP_SEGS) break;
+                        ap->segs[ap->n_segs++] = tmp[k];
+                    }
+                }
+            }
+            a = oe;
+        }
+        if (c) nc++;
+        p = a;
+    }
+    return nc;
+}
+
 /* 把当天已经记下的每终端总量从 day 文件里接回来。
  *
  * 「今日流量」只在跨天时清零（acct_roll_day），但客户端结构体在内存里，
@@ -384,8 +560,9 @@ static client_t *client_get(const char *mac, int create)
  * 所以反复重启不会叠账；代价是丢掉最后一次落盘之后的那 10 秒，比整天
  * 归零好得多。
  *
- * 只恢复总量，不恢复 hours[] 分段：分段的解析要多一层数组状态机，而它
- * 影响的是柱状图里重启前那几个小时的高度，不值得为它引入更多出错面。 */
+ * 恢复三样东西：每终端总量、24 小时分段、每应用明细。最后一项是重点 ——
+ * 少了它重启后应用占比会塌成 0.x%，看上去像归因坏了（见 day_restore_apps
+ * 上面的长注释）。 */
 static void day_restore(void)
 {
     char path[300], date[32];
@@ -393,7 +570,7 @@ static void day_restore(void)
     char *buf = NULL;
     long sz;
     char *p;
-    int n = 0;
+    int n = 0, na;
 
     ol_localdate("%Y-%m-%d", G.now, date, sizeof(date));
     snprintf(path, sizeof(path), "%s/day/%s.json", G.dir, date);
@@ -418,43 +595,104 @@ static void day_restore(void)
      * 后面 apps 段里的 key 是 "aa:bb:..":[...] （不是 "mac":"），所以只
      * 认 "mac":" 不会误伤。 */
     p = strstr(buf, "\"clients\":[");
-    while (p && (p = strstr(p, "\"mac\":\"")) != NULL) {
-        char mac[32];
-        char *q, *lim;
-        uint64_t up = 0, down = 0;
-        size_t i = 0;
+    if (p) {
+        while ((p = strstr(p, "\"mac\":\"")) != NULL) {
+            char mac[32];
+            char *q, *lim;
+            uint64_t up = 0, down = 0;
+            size_t i = 0;
+            client_t *c;
 
-        p += 7;                            /* 跳过 "mac":" */
-        while (*p && *p != '"' && i < sizeof(mac) - 1) mac[i++] = *p++;
-        mac[i] = '\0';
-        if (!mac[0]) break;
+            p += 7;                            /* 跳过 "mac":" */
+            while (*p && *p != '"' && i < sizeof(mac) - 1) mac[i++] = *p++;
+            mac[i] = '\0';
+            if (!mac[0]) break;
 
-        /* 本条的边界：下一个 "mac":" 之前。避免把后面条目的数字读进来 */
-        lim = strstr(p, "\"mac\":\"");
-        if (!lim) lim = buf + sz;
-        q = strstr(p, "\"day_down\":");
-        if (q && q < lim) down = strtoull(q + 11, NULL, 10);
-        q = strstr(p, "\"day_up\":");
-        if (q && q < lim) up = strtoull(q + 9, NULL, 10);
+            /* 本条的边界：下一个 "mac":" 之前。避免把后面条目的数字读进来 */
+            lim = strstr(p, "\"mac\":\"");
+            if (!lim) lim = buf + sz;
+            q = strstr(p, "\"day_down\":");
+            if (q && q < lim) down = strtoull(q + 11, NULL, 10);
+            q = strstr(p, "\"day_up\":");
+            if (q && q < lim) up = strtoull(q + 9, NULL, 10);
 
-        if (up || down) {
-            client_t *c = client_get(mac, 1);
+            c = client_get(mac, 1);
             if (c) {
                 c->up += up;
                 c->down += down;
                 G.total_up += up;
                 G.total_down += down;
+
+                /* 24 小时分段：write_day() 里是定长 24 个 {"up":N,"down":N}，
+                 * 不缺项，所以按下标直接对位。不恢复它的话，重启前那几个小时
+                 * 的柱子会整排归零，跟「总量接回来了」自相矛盾。 */
+                q = strstr(p, "\"hours\":[");
+                if (q && q < lim) {
+                    int k;
+                    char *h = q + 9;
+                    for (k = 0; k < 24; k++) {
+                        uint64_t hu = 0, hd = 0;
+                        while (h < lim && *h != '{') h++;
+                        if (h >= lim) break;
+                        h = day_pair(h, lim, &hu, &hd);
+                        c->hours[k].up += hu;
+                        c->hours[k].down += hd;
+                        /* 全局那条柱状图就是各终端之和（account_totals 里两边
+                         * 同增），所以直接累加，不用另算一遍。 */
+                        G.hours[k].up += hu;
+                        G.hours[k].down += hd;
+                    }
+                }
                 n++;
             }
+            p = lim;
         }
-        p = lim;
     }
+
+    /* 应用明细单独走一遍：它和 clients 是两个平级的段，状态机不共用。 */
+    na = day_restore_apps(buf, sz);
     free(buf);
+
+    /* 补齐「接回了总量、应用明细却短一截」的差额，记到 appid 0（未识别）。
+     *
+     * 这笔差额是历史遗留：在本次修复之前，每次重启都只接回总量、丢掉 apps[]，
+     * 于是差额一路累积 —— 实测有线那台 46.9 GB 里只有 227 MB 有应用明细。
+     * 那 46 GB 的应用身份**确实丢了**，编不回来，也不该硬摊给某个应用。
+     *
+     * 记成「未识别」比让它空着强两点：应用占比加起来仍然是 100%（这是页面
+     * 一直在用的前提），而且那一大块「未识别」本身就在说「这些字节当时没
+     * 记下应用」，比显示 0.5% 那种看起来像坏掉的数字诚实。跨过零点自然消失。 */
+    {
+        int i, adj = 0;
+        for (i = 0; i < G.n_clients; i++) {
+            client_t *c = &G.clients[i];
+            uint64_t su = 0, sd = 0, gu, gd;
+            int j, ai;
+
+            for (j = 0; c->apps && j < c->n_apps; j++) {
+                su += c->apps[j].up;
+                sd += c->apps[j].down;
+            }
+            /* 分开算上下行，不按比例猜：两边各有一份自己的总量，直接用差。 */
+            gu = c->up   > su ? c->up   - su : 0;
+            gd = c->down > sd ? c->down - sd : 0;
+            if (!gu && !gd) continue;
+            ai = app_get(c, 0);
+            if (ai < 0) continue;
+            c->apps[ai].up += gu;
+            c->apps[ai].down += gd;
+            adj++;
+        }
+        if (adj)
+            ol_log("acct: day 文件里 %d 台机有历史遗留的未归因存量"
+                   "（早前重启只接回总量、丢了应用明细），已记到未识别", adj);
+    }
+
     if (n)
         ol_log("acct: restored today's totals for %d client(s) from day/%s.json "
-               "(%llu/%llu MB down/up)", n, date,
+               "(%llu/%llu MB down/up), app split for %d client(s)", n, date,
                (unsigned long long)(G.total_down >> 20),
-               (unsigned long long)(G.total_up >> 20));
+               (unsigned long long)(G.total_up >> 20), na);
 }
 
 /* Publish the address a device actually uses. DHCP leases are the most
@@ -1294,7 +1532,13 @@ static void ct_settle(const ct_rec_t *o, time_t ts, int destroy,
                 f->host[sizeof(f->host) - 1] = '\0';
             }
             feature_lookup(h, (int)rport, o->ipproto, &late);
-            if (late > 0) f->appid = late;
+            if (late > 0) {
+                f->appid = late;
+                /* 认出一条流就加权重，不依赖这一笔有没有字节落地。
+                 * 无线终端的字节被 acct_sync() 的取大整份吸收，account()
+                 * 根本不会被调用，光靠那边加权重会漏掉整台手机。 */
+                appw_bump(client_get(f->mac, 1), late, OL_APPW_BUMP);
+            }
         }
     }
     /* 同 IP 归因排在域名之后：域名是更精确的证据，实在没有了才退到
