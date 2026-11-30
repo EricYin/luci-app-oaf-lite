@@ -257,10 +257,13 @@ static int parse_plaintext(char *text)
 }
 
 /* Accept BOTH the official encrypted feature.bin and the plaintext
- * feature_v4_converted.cfg. The plaintext file is byte-identical to the
- * decrypted ciphertext, so the rule index is identical either way. Using the
- * plaintext file is the default: it can be edited/extended by the user
- * without the XTEA toolchain, and no kernel feature push is involved. */
+ * feature_v4_converted.cfg. The plaintext file carries the same rule set as the
+ * decrypted ciphertext — verified against a real pair: 559 ids both sides, id
+ * sets identical, zero differences in the host/port rules. The only edit is
+ * cosmetic: 22 app names have their first letter capitalised for display
+ * (poki -> Poki, uu加速器 -> Uu加速器). Using the plaintext file is the default:
+ * it can be edited/extended by the user without the XTEA toolchain, and no
+ * kernel feature push is involved. */
 int feature_load(const char *path)
 {
     FILE *f;
