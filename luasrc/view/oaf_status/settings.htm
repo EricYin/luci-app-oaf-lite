@@ -157,6 +157,98 @@
 	}
 	.oaf-set-editor:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, .16); }
 
+	/* ---------------------------------------------------------- 总开关卡片 */
+
+	/* 两张卡片之间留一口气，不然边框会黏在一起 */
+	.oaf-settings .cbi-section + .cbi-section { margin-top: 14px; }
+
+	.oaf-sw-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 14px;
+		flex-wrap: wrap;
+	}
+	.oaf-sw-title { font-size: 14px; font-weight: 600; color: var(--text-color-high, #333); }
+	.oaf-sw-desc {
+		font-size: 12px;
+		line-height: 1.75;
+		color: var(--text-color-medium, #6b7280);
+		margin-top: 3px;
+		max-width: 60ch;
+	}
+
+	/* 开关本体：label 包住 input + 轨道，点击整行都能切 */
+	.oaf-sw {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 9px;
+		cursor: pointer;
+		user-select: none;
+		flex: none;
+	}
+	.oaf-sw input {
+		position: absolute;
+		opacity: 0;
+		width: 0;
+		height: 0;
+	}
+	.oaf-sw-track {
+		position: relative;
+		width: 42px;
+		height: 24px;
+		border-radius: 12px;
+		background: #cbd5e1;
+		transition: background-color .2s ease;
+		flex: none;
+	}
+	.oaf-sw-knob {
+		position: absolute;
+		top: 3px;
+		left: 3px;
+		width: 18px;
+		height: 18px;
+		border-radius: 50%;
+		background: #fff;
+		box-shadow: 0 1px 3px rgba(0, 0, 0, .28);
+		transition: transform .2s ease;
+	}
+	.oaf-sw input:checked + .oaf-sw-track { background: #16a34a; }
+	.oaf-sw input:checked + .oaf-sw-track .oaf-sw-knob { transform: translateX(18px); }
+	.oaf-sw input:disabled + .oaf-sw-track { opacity: .5; }
+	.oaf-sw input:focus-visible + .oaf-sw-track { box-shadow: 0 0 0 3px rgba(37, 99, 235, .25); }
+	.oaf-sw-label {
+		font-size: 12.5px;
+		font-weight: 600;
+		color: var(--text-color-medium, #6b7280);
+		min-width: 3.4em;
+	}
+	.oaf-sw-label.on  { color: #15803d; }
+	.oaf-sw-label.off { color: #b45309; }
+
+	.oaf-sw-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 16px;
+		font-size: 12px;
+		line-height: 1.7;
+		color: var(--text-color-medium, #6b7280);
+		margin-top: 10px;
+	}
+	.oaf-sw-meta b { color: var(--text-color-high, #333); font-weight: 600; }
+	.oaf-sw-meta code {
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+		font-size: 11.5px;
+	}
+
+	[data-darkmode="true"] .oaf-sw-track { background: rgba(255, 255, 255, .18); }
+	[data-darkmode="true"] .oaf-sw input:checked + .oaf-sw-track { background: #16a34a; }
+	[data-darkmode="true"] .oaf-sw-label.on { color: #4ade80; }
+	[data-darkmode="true"] .oaf-sw-label.off { color: #fbbf24; }
+	[data-darkmode="true"] .oaf-sw-meta { color: #9aa3ad; }
+	[data-darkmode="true"] .oaf-sw-meta b { color: #e8eaed; }
+
 	/* 提示 / 结果 */
 	.oaf-set-hint {
 		font-size: 12px;
@@ -235,7 +327,34 @@
 </style>
 
 <div class="user-status-content oaf-settings">
+	<!-- 总开关。关掉之后进程整个退出，不是把采样间隔调慢那种假关。 -->
 	<div class="cbi-section">
+		<div class="oaf-sw-head">
+			<div>
+				<div class="oaf-sw-title">采样器总开关</div>
+				<div class="oaf-sw-desc" id="oaf_sw_desc">
+					关闭后采样器进程完全退出，不再读取 conntrack / PPE，路由器回到没有这个插件的状态。
+					已记录的统计留在内存盘里，列表页仍可查看；重新打开接着累，断电重启自然清空。
+				</div>
+			</div>
+			<label class="oaf-sw" title="开启 / 关闭采样器">
+				<input type="checkbox" id="oaf_sw_enable">
+				<span class="oaf-sw-track"><span class="oaf-sw-knob"></span></span>
+				<span class="oaf-sw-label" id="oaf_sw_state">—</span>
+			</label>
+		</div>
+		<div class="oaf-sw-meta" id="oaf_sw_meta"></div>
+		<div class="oaf-set-msg" id="oaf_sw_msg"></div>
+	</div>
+
+	<div class="cbi-section">
+
+		<div class="oaf-sw-head" style="margin-bottom:12px">
+			<div>
+				<div class="oaf-sw-title">应用识别特征库</div>
+				<div class="oaf-sw-desc">采样器只在启动时解析一次，保存后会自动重启生效。</div>
+			</div>
+		</div>
 
 		<div class="oaf-set-bar">
 			<div class="oaf-set-tabs" id="oaf_set_tabs"></div>
@@ -259,6 +378,8 @@
 (function () {
 	var API_READ  = "<%=url('admin/status/oaf_users/api/feature_read')%>";
 	var API_WRITE = "<%=url('admin/status/oaf_users/api/feature_write')%>";
+	var API_STATE = "<%=url('admin/status/oaf_users/api/sampler_state')%>";
+	var API_SET   = "<%=url('admin/status/oaf_users/api/sampler_set')%>";
 
 	var files    = [];      // 服务端返回的两份库（含全文）
 	var cur      = null;    // 当前文件名
@@ -272,6 +393,13 @@
 	var $msg    = document.getElementById('oaf_set_msg');
 	var $save   = document.getElementById('oaf_set_save');
 	var $reload = document.getElementById('oaf_set_reload');
+
+	var $sw       = document.getElementById('oaf_sw_enable');
+	var $swState  = document.getElementById('oaf_sw_state');
+	var $swMeta   = document.getElementById('oaf_sw_meta');
+	var $swMsg    = document.getElementById('oaf_sw_msg');
+	var $swDesc   = document.getElementById('oaf_sw_desc');
+	var swBusy    = false;
 
 	// ---------------------------------------------------------------- 工具
 	function esc(s) {
@@ -415,6 +543,107 @@
 	}
 
 	// ---------------------------------------------------------------- 动作
+	// ---------------------------------------------------------------- 总开关
+	function fmtDur(s) {
+		s = Number(s) || 0;
+		if (s < 60) return s + ' 秒';
+		if (s < 3600) return Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
+		if (s < 86400) return Math.floor(s / 3600) + ' 时 ' + Math.floor((s % 3600) / 60) + ' 分';
+		return Math.floor(s / 86400) + ' 天 ' + Math.floor((s % 86400) / 3600) + ' 时';
+	}
+
+	function swShow(kind, html) {
+		$swMsg.className = 'oaf-set-msg show ' + kind;
+		$swMsg.innerHTML = html;
+	}
+
+	// running 才是真相，enable 只是「下次启动要不要拉」。
+	// 两者不一致（点了关但 stop 还没走完）时以 running 为准显示，并补一句说明。
+	function renderSwitch(d) {
+		var on = Number(d.enable) ? true : false;
+		var running = Number(d.running) ? true : false;
+
+		$sw.disabled = false;
+		$sw.checked = on;
+
+		var cls = 'oaf-sw-label', txt;
+		if (running) { cls += ' on';  txt = '运行中'; }
+		else         { cls += ' off'; txt = '已停止'; }
+		$swState.className = cls;
+		$swState.textContent = txt;
+
+		$swDesc.innerHTML = on
+			? '关闭后采样器进程完全退出，不再读取 conntrack / PPE，路由器回到没有这个插件的状态。'
+				+ '已记录的统计留在内存盘里，列表页仍可查看；重新打开接着累，断电重启自然清空。'
+			: '采样器已关闭，CPU 和内存占用为零。数据仍留在内存盘里（页面还能看关闭之前的账），'
+				+ '打开开关会接着累加，不会清零。';
+
+		var bits = [];
+		if (running) {
+			bits.push('<span>进程 <b>PID ' + Number(d.pid || 0) + '</b></span>');
+			if (d.rss_kb) bits.push('<span>内存 <b>' + (Number(d.rss_kb) / 1024).toFixed(1) + ' MB</b></span>');
+			if (d.threads) bits.push('<span>线程 <b>' + Number(d.threads) + '</b></span>');
+			if (d.cpu_pct !== undefined) bits.push('<span>平均 CPU <b>' + Number(d.cpu_pct).toFixed(1) + '%</b>（单核）</span>');
+			if (d.uptime_sec) bits.push('<span>已运行 <b>' + fmtDur(d.uptime_sec) + '</b></span>');
+			if (d.clients) bits.push('<span>终端 <b>' + Number(d.clients) + '</b> 台</span>');
+		} else {
+			bits.push('<span>进程未运行，<b>0 CPU / 0 内存</b></span>');
+			if (d.clients) bits.push('<span>关闭前记录了 <b>' + Number(d.clients) + '</b> 台终端</span>');
+		}
+		bits.push('<span>数据 <b>' + (Number(d.data_kb || 0) / 1024).toFixed(1) + ' MB</b>'
+			+ (Number(d.data_on_tmpfs) ? '，位于内存盘 <code>/tmp/oaf-lite</code>，不写闪存' : '')
+			+ '</span>');
+		$swMeta.innerHTML = bits.join('');
+
+		if (!on && running) {
+			swShow('warn', '开关是关闭的，但进程还在（可能是上一次停止没走完）。再点一次开关即可。');
+		}
+	}
+
+	function loadSwitch() {
+		request('GET', API_STATE, null, function (d) {
+			if (!d || !d.ok) { $swMeta.innerHTML = '读取状态失败'; return; }
+			renderSwitch(d);
+		});
+	}
+
+	$sw.addEventListener('change', function () {
+		if (swBusy) return;
+		var want = $sw.checked ? 1 : 0;
+		var tip = want
+			? '打开采样器？会立刻启动进程开始采集。'
+			: '关闭采样器？进程会完全退出，停止采集。\n\n'
+				+ '已经记录的统计会留在内存盘里，列表页仍能看到关闭之前的数据；'
+				+ '重新打开会接着累加，不会清零。';
+		if (!confirm(tip)) {
+			// 用户取消：把 UI 拨回去，别让开关停在没提交的位置
+			$sw.checked = !want;
+			return;
+		}
+
+		swBusy = true;
+		$sw.disabled = true;
+		swShow('warn', want ? '正在启动采样器…' : '正在停止采样器…');
+
+		request('POST', API_SET, { enable: want }, function (d, status) {
+			swBusy = false;
+			$sw.disabled = false;
+			if (!d) { $sw.checked = !want; swShow('err', '操作失败：没有响应（HTTP ' + status + '）'); return; }
+			if (!d.ok) { $sw.checked = !want; swShow('err', esc(d.error || '操作失败')); return; }
+
+			renderSwitch(d);
+			if (!Number(d.applied)) {
+				swShow('err', esc(d.error || '状态没有按预期改变'));
+				return;
+			}
+			swShow('ok', want
+				? '采样器已启动，开始采集。列表页的数据会接着累加。'
+				: '采样器已停止，CPU 和内存占用已释放。数据留在内存盘，随时可以再打开。');
+			// 这里刻意不重读特征库：那份请求会把编辑器内容复位，用户正在改的
+			// 规则会凭空消失。开关只影响「保存后会不会重启」，hint 文字不必跟着变。
+		});
+	});
+
 	function load(after) {
 		$save.disabled = true;
 		request('GET', API_READ, null, function (d, status) {
@@ -536,6 +765,16 @@
 	});
 
 	load();
+
+	// 总开关的状态单独拉一份：它和特征库那次读取互不依赖，任何一边失败都不该
+	// 拖住另一边。之后每 10 秒刷一次，为的是让「内存 / 平均 CPU / 已运行」
+	// 这几个数是活的 —— 它们本来就在变，写死一个快照反而误导。
+	loadSwitch();
+	var swTimer = setInterval(function () {
+		if (swBusy) return;
+		if (document.hidden) return;   // 页面在后台就别浪费请求
+		loadSwitch();
+	}, 10000);
 
 	// 一条没保存就关页面时拦一下
 	window.addEventListener('beforeunload', function (e) {

@@ -20,3 +20,6 @@ config oaf-lite 'main'
 	option tz '8'
 	option fast '1'
 	option slow '3'
+	# 采样器总开关（1 开 / 0 关）。设置页的开关写这里；关掉后 procd 不再拉起
+	# 进程，已经落盘的统计留着，重新打开接着累。
+	option enable '1'

@@ -6,6 +6,14 @@ USE_PROCD=1
 
 start_service() {
 	config_load oaf-lite
+	config_get enable   main enable   "1"
+	# 总开关。关掉之后 procd 不会拉起进程，/tmp/oaf-lite 里已有的数据留着不动
+	# （页面还能显示关掉之前的账），重新打开接着用。设置页的那个开关写的就是
+	# 这个值，见 luasrc/controller/oaf_status_users.lua: api_sampler_set。
+	[ "$enable" = "0" ] && {
+		logger -t oaf-lite "disabled by uci oaf-lite.main.enable=0, not starting"
+		return 0
+	}
 	config_get lan_if   main lan_if   "br-lan"
 	config_get feature  main feature  "/etc/fwxd/feature.cfg"
 	config_get tz       main tz       "8"

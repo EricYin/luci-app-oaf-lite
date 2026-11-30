@@ -52,6 +52,8 @@ function index()
 	entry({"admin", "status", "oaf_users", "api", "history_traffic"},       call("api_history_traffic"),       nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "proto_traffic"},         call("api_proto_traffic"),         nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "sampler_info"},          call("api_sampler_info"),          nil).leaf = true
+	entry({"admin", "status", "oaf_users", "api", "sampler_state"},         call("api_sampler_state"),         nil).leaf = true
+	entry({"admin", "status", "oaf_users", "api", "sampler_set"},           call("api_sampler_set"),           nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "feature_read"},          call("api_feature_read"),          nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "feature_write"},         call("api_feature_write"),         nil).leaf = true
 end
@@ -1361,6 +1363,141 @@ function api_sampler_info()
 	json_out(d)
 end
 
+-- ---------------------------------------------------------------- 设置：总开关
+-- 采样器可以整个关掉。uci oaf-lite.main.enable=0 之后 init 脚本第一行就 return，
+-- procd 不会拉起进程 —— 路由器回到「没装这个插件」的负载状态，不是把轮询调慢
+-- 那种假关。
+--
+-- 关掉不动 /tmp/oaf-lite：那是 tmpfs，数据留着，列表页还能显示关闭之前记的账；
+-- 重新打开时 day_restore() 会把当天总量接回来接着累。断电自然清空，不需要
+-- 任何清理逻辑 —— 这也是「会不会磨闪存」的答案：统计一个字节都不写 flash，
+-- 真正落盘的只有昵称、特征库、uart 配置这三处用户主动改的东西。
+
+local function uci_get(opt, def)
+	local v = sys.exec("uci -q get oaf-lite.main." .. opt)
+	if type(v) ~= "string" then return def end
+	v = v:gsub("^%s+", ""):gsub("%s+$", "")
+	if v == "" then return def end
+	return v
+end
+
+-- 从 /proc/<pid>/stat 里取 CPU 时间。
+--
+-- 不能按空格直接切：comm 字段（第 2 项）外面是括号、里面可能有空格，
+-- 一切就整体错位。从最后一个 ')' 之后开始切，f[1] 就是第 3 项 state。
+local function proc_cpu(pid)
+	local raw = fs.readfile("/proc/" .. pid .. "/stat")
+	if not raw then return nil end
+	local tail = raw:match("%)%s*(.*)$")
+	if not tail then return nil end
+	local f = {}
+	for x in tail:gmatch("%S+") do f[#f + 1] = x end
+	if #f < 20 then return nil end
+	local utime = tonumber(f[12]) or 0   -- 原字段 14
+	local stime = tonumber(f[13]) or 0   -- 原字段 15
+	local start = tonumber(f[20]) or 0   -- 原字段 22，单位 tick
+	return utime + stime, start
+end
+
+local function dir_kb(path)
+	local r = sys.exec("du -sk " .. path .. " 2>/dev/null")
+	return tonumber((r or ""):match("^(%d+)")) or 0
+end
+
+-- 采一份进程状态。running 优先看 pidof，而不是看 uci 里的开关值 ——
+-- 用户点了关、stop 还没走完的那一两秒里，两个真相会不一致，页面要显示
+-- 真跑没跑，不然开关弹回去看着像坏了。
+local function sampler_state()
+	local want = tonumber(uci_get("enable", "1")) or 1
+	local pid  = tonumber((sys.exec("pidof oaf-lite") or ""):match("(%d+)"))
+	local out  = { ok = 1, enable = want, running = 0 }
+
+	if pid then
+		local st = fs.readfile("/proc/" .. pid .. "/status")
+		local ticks, start = proc_cpu(pid)
+		if st then
+			out.running   = 1
+			out.pid       = pid
+			out.rss_kb    = tonumber(st:match("VmRSS:%s*(%d+)")) or 0
+			out.vm_kb     = tonumber(st:match("VmSize:%s*(%d+)")) or 0
+			out.threads   = tonumber(st:match("Threads:%s*(%d+)")) or 0
+		end
+		if ticks and start then
+			local up = tonumber((fs.readfile("/proc/uptime") or ""):match("^(%d+%.?%d*)")) or 0
+			-- HZ 在这类 MIPS/ARM 固件上恒为 100；start 是开机以来的 tick 数。
+			local age = up - start / 100
+			if age > 1 then
+				out.uptime_sec = math.floor(age)
+				-- 进程生命周期内的平均 CPU，不是瞬时值：瞬时值要两次采样才
+				-- 算得出来，而设置页几秒才刷一次，平均反而更能说明「重不重」。
+				out.cpu_pct = math.floor((ticks / 100) / age * 1000 + 0.5) / 10
+			end
+		end
+	end
+
+	out.data_kb = dir_kb(LITE_DIR)
+	local u = lite_json(LITE_DIR .. "/users.json")
+	if type(u) == "table" and type(u.users) == "table" then
+		out.clients = #u.users
+	end
+	-- 数据在 tmpfs 上：这句话直接印在页面上，省得每次都被问「会不会写坏闪存」。
+	-- 不查 /proc/mounts 而是按 nixio 的 statfs 拿不准字段名，这里只认挂载行，
+	-- 形如 `tmpfs /tmp tmpfs rw,nosuid,nodev,noatime 0 0`。
+	out.data_on_tmpfs = (fs.readfile("/proc/mounts") or ""):find(" /tmp tmpfs ", 1, true)
+		and 1 or 0
+	return out
+end
+
+function api_sampler_state()
+	json_out(sampler_state())
+end
+
+-- POST enable=0|1
+function api_sampler_set()
+	local want = luci.http.formvalue("enable")
+	if want ~= "0" and want ~= "1" then
+		json_out({ ok = 0, error = "enable 只接受 0 或 1" })
+		return
+	end
+
+	sys.call("uci -q set oaf-lite.main.enable=" .. want)
+	-- 注意：uci commit 本身不会触发重启（那要 reload_config 比对 md5 才发
+	-- service event），所以下面这两行是唯一会动进程的地方，不存在竞态。
+	local err = sys.call("uci -q commit oaf-lite")
+	if err ~= 0 then
+		json_out({ ok = 0, error = "写 /etc/config/oaf-lite 失败（" .. tostring(err) .. "）" })
+		return
+	end
+
+	sys.call("/etc/init.d/oaf-lite stop >/dev/null 2>&1")
+	if want == "1" then
+		sys.call("/etc/init.d/oaf-lite start >/dev/null 2>&1")
+	end
+
+	-- 等进程真的起来 / 真的没了再回话。不确认就回，页面拿到的是自己以为的
+	-- 状态，用户下次刷新会看到开关「自己弹回去了」。
+	local target = tonumber(want)
+	local reached = false
+	for _ = 1, 25 do
+		local pid = (sys.exec("pidof oaf-lite") or ""):match("%d+")
+		if (target == 1 and pid) or (target == 0 and not pid) then
+			reached = true
+			break
+		end
+		nixio.nanosleep(0, 200000000)
+	end
+
+	local out = sampler_state()
+	out.ok = 1
+	out.applied = reached and 1 or 0
+	if not reached then
+		out.error = (target == 1)
+			and "已打开开关，但 5 秒内进程没有起来，请到 系统→启动项 确认 oaf-lite 是启用状态"
+			or "已关闭开关，但进程还在，请手动执行 /etc/init.d/oaf-lite stop"
+	end
+	json_out(out)
+end
+
 -- ---------------------------------------------------------------- 设置：特征库
 -- 设置页只开放这两个文件。文件名 -> 绝对路径写成固定表，从不拿用户输入拼路径，
 -- 所以 ../ 之类的穿越根本进不来；表里没有的名字一律拒绝。
@@ -1543,6 +1680,20 @@ function api_feature_write()
 	--    来自新进程，不需要拿时间戳去猜（stats.json 的 updated 是按秒取的，
 	--    同一秒内重启会读到旧进程那一份，实测因此少算过一条规则）。
 	local APPDB = LITE_DIR .. "/app_names.json"
+
+	-- 总开关关着的时候没有进程可重启。这里必须提前返回：否则下面要等 20 秒
+	-- 等一个永远不会出现的 app_names.json，再报「重启可能失败了」—— 文件其实
+	-- 好好躺在磁盘上，只是用户自己把采样器关了。规则下次打开开关时生效。
+	if uci_get("enable", "1") == "0" then
+		local out = feature_meta(spec, false)
+		out.ok   = 1
+		out.saved = 1
+		out.disabled = 1
+		out.warn = "文件已保存。采样器总开关当前是关闭的，规则会在打开开关后生效。"
+		json_out(out)
+		return
+	end
+
 	sys.call("/etc/init.d/oaf-lite stop >/dev/null 2>&1")
 	fs.remove(FEATURE_STATS)
 	fs.remove(APPDB)
