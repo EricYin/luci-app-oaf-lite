@@ -560,9 +560,10 @@ static int day_restore_apps(char *buf, long sz)
  * 所以反复重启不会叠账；代价是丢掉最后一次落盘之后的那 10 秒，比整天
  * 归零好得多。
  *
- * 恢复三样东西：每终端总量、24 小时分段、每应用明细。最后一项是重点 ——
- * 少了它重启后应用占比会塌成 0.x%，看上去像归因坏了（见 day_restore_apps
- * 上面的长注释）。 */
+ * 恢复四样东西：每终端总量、24 小时分段、每应用明细、最近访问的网址。
+ * 应用明细是重点 —— 少了它重启后应用占比会塌成 0.x%，看上去像归因坏了
+ * （见 day_restore_apps 上面的长注释）；网址少了则是所有终端那一列变空，
+ * 等各自下一次握手才有值。 */
 static void day_restore(void)
 {
     char path[300], date[32];
@@ -622,6 +623,23 @@ static void day_restore(void)
                 c->down += down;
                 G.total_up += up;
                 G.total_down += down;
+
+                /* 「正在访问的网址」先接回来，页面不用等这台机下一次握手。
+                 * 空串等于没记过，保持原样即可。 */
+                q = strstr(p, "\"url\":\"");
+                if (q && q < lim) {
+                    char *uh = q + 7;
+                    char *ue = (char *)memchr(uh, '"', (size_t)(lim - uh));
+                    if (ue) {
+                        size_t ul = (size_t)(ue - uh);
+                        if (ul >= sizeof(c->host)) ul = sizeof(c->host) - 1;
+                        memcpy(c->host, uh, ul);
+                        c->host[ul] = '\0';
+                        q = strstr(p, "\"url_ts\":");
+                        if (q && q < lim)
+                            c->host_ts = (time_t)strtoull(q + 9, NULL, 10);
+                    }
+                }
 
                 /* 24 小时分段：write_day() 里是定长 24 个 {"up":N,"down":N}，
                  * 不缺项，所以按下标直接对位。不恢复它的话，重启前那几个小时
@@ -2552,8 +2570,16 @@ static void write_day(sb_t *b)
         client_t *c = &G.clients[i];
         if (i) sb_add(b, ",");
         sb_add(b, "{\"mac\":"); sb_jstr(b, c->mac);
-        sb_add(b, ",\"day_up\":%s,\"day_down\":%s,\"hours\":",
-               N(c->up), N(c->down));
+        sb_add(b, ",\"day_up\":%s,\"day_down\":%s", N(c->up), N(c->down));
+        /* 「正在访问的网址」和它的时间戳也落盘。
+         *
+         * 这个字段只在内存里（client_t.host），进程一重启就没了，于是页面上
+         * 所有终端的网址列会空一段时间 —— 要等各自下一次握手被 probe 抓到才
+         * 有值。实测刷完固件重启后，有线那台空了十几分钟才恢复。
+         * 和 apps[]/hours[] 是同一类缺口：只接回总量、不接回「最近看到的东西」。
+         * 放 day 文件里是因为它本身就是「今天的快照」，跨零点清零正合适。 */
+        sb_add(b, ",\"url\":"); sb_jstr(b, c->host);
+        sb_add(b, ",\"url_ts\":%s,\"hours\":", N((uint64_t)c->host_ts));
         sb_buckets(b, c->hours);
         sb_add(b, "}");
     }
