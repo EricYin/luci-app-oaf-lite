@@ -2,8 +2,6 @@
 
 终端流量统计（User List）。自包含的 OpenWrt 插件包：一个 C 采样器 + LuCI 页面 + 配置 + 服务。
 
-从 [61555012/Actions-OpenWrt-ponwrt](https://github.com/61555012/Actions-OpenWrt-ponwrt) 的 `luci-app-oaf-lite` 与 `files/` 叠加层合并而来，改成标准插件包结构，可直接被任意 OpenWrt/ImmortalWrt 构建仓库 clone 使用。
-
 ---
 
 ## 目录结构
@@ -233,13 +231,6 @@ option feature '/etc/fwxd/feature.cfg'
 
 代码 `GPL-2.0-or-later`（沿用上游）。
 
-需要注意再分发许可的两块**非代码资源**（都不在本包里，或需自行确认）：
-
-- `htdocs/luci-static/resources/oaf/app_icons/`（3.4MB）—— 第三方应用图标，大概率来自各家 App 官方素材
-- `/etc/fwxd/feature.cfg`、`feature.bin` —— OAF 项目的特征库，上游未声明许可
-
-所以这个仓库**建议先建私有用**，等确认图标来源后再决定是否公开。
-
 ---
 
 ## 已验证
@@ -254,3 +245,7 @@ option feature '/etc/fwxd/feature.cfg'
   扣掉以太网帧头后层内误差 0.05~0.3%；空闲内存 `VmHWM == VmRSS ≈ 3.4 MB`
 - **未验证**：`build-apk.yml` 这条 SDK 出包路径（2026-11-30 新增，
   首次 CI 运行后才能确认；基座 SDK 的 feeds 若变动可能要调）
+
+---
+
+<sub>本项目由 <a href="https://github.com/61555012/Actions-OpenWrt-ponwrt">61555012/Actions-OpenWrt-ponwrt</a> 的 luci-app-oaf-lite 与 files/ 叠加层合并而来，已改为标准插件包结构，可直接被任意 OpenWrt / ImmortalWrt 构建仓库 clone 使用。</sub>
