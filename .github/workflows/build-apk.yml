@@ -1,0 +1,165 @@
+# 只编 luci-app-oaf-lite 这一个包，产出可直接安装的 .apk。
+#
+# 为什么需要它：整机固件编译两个多小时，而本包是纯用户态（静态链接的 C 采样器
+# + Lua 页面 + 配置），完全可以拿官方 SDK 单独编。改页面/改采样逻辑/改配置时
+# 走这条路，几十秒出包，不用碰固件仓库。
+#
+# 产物：Release「apk-latest」里的 luci-app-oaf-lite-<ver>-r<n>.apk（aarch64_cortex-a53）
+# 设备侧安装：
+#   scp luci-app-oaf-lite-*.apk root@192.168.13.1:/tmp/
+#   ssh root@192.168.13.1 'apk add --allow-untrusted /tmp/luci-app-oaf-lite-*.apk'
+#   ssh root@192.168.13.1 '/etc/init.d/oaf-lite restart && rm -f /tmp/luci-modulecache/*'
+#
+# 和 build-binary.yml 的分工：
+#   build-binary.yml  只出 /usr/bin/oaf-lite 裸二进制（秒级，调试用）
+#   build-apk.yml     出完整包（二进制 + 页面 + 配置 + postinst，可 apk add）
+#
+# ⚠️ 基座是 ImmortalWrt SNAPSHOT：SDK 文件名带 gcc 版本、内容每天变。所以这里
+#    按目录列表动态找文件名，不写死。要是某天 SDK 的 feeds 变了导致编不过，
+#    把 sdk_url 手动指到一个确定的归档地址即可。
+
+name: build-apk
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'htdocs/**'
+      - 'luasrc/**'
+      - 'root/**'
+      - 'Makefile'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      sdk_url:
+        description: '直接指定 SDK 地址（留空则从 latest snapshot 目录里找）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  TARGET_DIR: https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential zstd xz-utils rsync \
+            libncurses-dev libssl-dev python3 git wget
+          # SDK 里的 make 需要 rsync 做 package 镜像，缺了会在编译末尾报错
+
+      - name: 定位并下载 SDK
+        id: sdk
+        run: |
+          set -e
+          URL="${{ github.event.inputs.sdk_url }}"
+          if [ -z "$URL" ]; then
+            echo "→ 从 $TARGET_DIR 解析最新 SDK"
+            NAME=$(curl -fsSL --max-time 60 "$TARGET_DIR/" \
+                   | grep -oE 'immortalwrt-sdk-airoha-an7581[^"<>]*\.tar\.zst' \
+                   | head -1)
+            [ -n "$NAME" ] || { echo "!! 目录里没找到 SDK"; exit 1; }
+            URL="$TARGET_DIR/$NAME"
+          fi
+          echo "SDK: $URL"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          curl -fL --retry 3 --max-time 900 -o /tmp/sdk.tar.zst "$URL"
+          ls -lh /tmp/sdk.tar.zst
+
+      - name: 解包 SDK
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar -I unzstd -xf /tmp/sdk.tar.zst -C "$RUNNER_TEMP/sdk"
+          SDK=$(find "$RUNNER_TEMP/sdk" -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "SDK 根目录: $SDK"
+          echo "SDK_DIR=$SDK" >> "$GITHUB_ENV"
+          ls "$SDK" | head -20
+
+      - name: 放入本包
+        run: |
+          set -e
+          DEST="$SDK_DIR/package/luci-app-oaf-lite"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          # 用 rsync 而不是 cp -r：把 .git 和本地构建产物排除掉，
+          # 否则 SDK 会把 4 MB 的 .git 一起打进包，还会因为 CRLF/权限位出岔子。
+          rsync -a \
+            --exclude '.git' --exclude 'src/*.o' --exclude 'src/oaf-lite' \
+            ./ "$DEST"/
+          echo "包内容:"; ls "$DEST"
+
+      - name: 配置（只选本包，不选固件）
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          # 私有特征库不入库，CI 出的是「无官方库」版本：长尾应用会落到 OTHER，
+          # 编译和安装都不受影响（见 Makefile 的 (e) 段）。
+          grep -q '^CONFIG_PACKAGE_luci-app-oaf-lite=' .config 2>/dev/null || true
+          sed -i '/^# CONFIG_PACKAGE_luci-app-oaf-lite is not set$/d' .config 2>/dev/null || true
+          sed -i '/^CONFIG_PACKAGE_luci-app-oaf-lite=/d' .config 2>/dev/null || true
+          echo 'CONFIG_PACKAGE_luci-app-oaf-lite=m' >> .config
+          # 依赖（luci-base / luci-compat / lua / libuci-lua / conntrack / iw）
+          # 由 SDK 的 feeds 解析；这里跑 defconfig 只为把它们补进 .config。
+          make defconfig >/dev/null
+          grep -E '^CONFIG_PACKAGE_luci-app-oaf-lite=' .config \
+            || { echo "::error::包没进 .config"; exit 1; }
+          echo "✅ .config 已选中 luci-app-oaf-lite=m"
+
+      - name: 编译
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          make package/luci-app-oaf-lite/compile V=s -j"$(nproc)" 2>&1 | tail -60
+
+      - name: 收集产物
+        id: collect
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          # apk 基座产出 .apk，opkg 基座产出 .ipk —— 两种都认，免得基座换代就断
+          F=$(find bin/packages -name 'luci-app-oaf-lite*.apk' -o -name 'luci-app-oaf-lite*.ipk' \
+              2>/dev/null | head -1)
+          [ -n "$F" ] || { echo "::error::没找到包文件"; find bin -name '*oaf*' | head; exit 1; }
+          BASE=$(basename "$F")
+          cp "$F" "$GITHUB_WORKSPACE/$BASE"
+          cd "$GITHUB_WORKSPACE"
+          echo "file=$BASE" >> "$GITHUB_OUTPUT"
+          ls -l "$BASE"
+          sha256sum "$BASE" > "$BASE.sha256"; cat "$BASE.sha256"
+          # 解开看看里面到底装了什么：包名/版本/格式一眼可查，
+          # 不用等下一个人装到设备上才发现内容不对。
+          echo "--- 包内清单（前 20 条）---"
+          (tar -tf "$BASE" 2>/dev/null || ar t "$BASE" 2>/dev/null || echo "(无法直接列出，属正常)") | head -20
+
+      - name: 发布滚动 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: luci-app-oaf-lite 安装包（滚动更新）
+          body: |
+            由 CI 自动构建，对应 commit ${{ github.sha }}。
+            SDK 来源：${{ steps.sdk.outputs.url }}
+
+            aarch64_cortex-a53（airoha/an7581），ImmortalWrt SNAPSHOT 基座。
+            装在设备上：
+
+            ```
+            apk add --allow-untrusted luci-app-oaf-lite-*.apk
+            /etc/init.d/oaf-lite restart
+            ```
+
+            注意：私有特征库（feature.cfg/feature.bin）按授权不入库，
+            这个包不带官方库，长尾应用会显示为 OTHER。
+          files: |
+            ${{ steps.collect.outputs.file }}
+            ${{ steps.collect.outputs.file }}.sha256
+          fail_on_unmatched_files: true

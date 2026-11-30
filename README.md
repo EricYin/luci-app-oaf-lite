@@ -14,7 +14,9 @@ luci-app-oaf-lite/
 ├── src/                            # C 采样器 → /usr/bin/oaf-lite
 │   ├── Makefile                    # all / compile / install / selftest / clean
 │   ├── oaf_lite.c                  # 主程序
-│   ├── acct.c                      # 流量记账（conntrack 差分）
+│   ├── acct.c                      # 流量记账（conntrack + 硬件计数器取大）
+│   ├── ppe.c                       # AN7581 PPE 每流硬件计数（/sys/kernel/debug/ppe）
+│   ├── wifi.c                      # 无线 per-station 硬件计数（iw station dump）
 │   ├── probe.c                     # 首包采样（TLS/HTTP/QUIC/DNS）
 │   ├── feature.c                   # OAF 特征库解析
 │   ├── util.c
@@ -28,14 +30,23 @@ luci-app-oaf-lite/
 │   └── luci-static/resources/
 │       ├── oaf_status/             # 页面 JS/CSS + echarts + jquery
 │       └── oaf/app_icons/          # 应用图标（3.4MB）
-└── root/                           # → 原样铺到 /
-    ├── etc/config/oaf-lite
-    ├── etc/init.d/oaf-lite
-    ├── etc/uci-defaults/99-oaf-lite
-    ├── etc/oaf-lite/nicknames.json
-    ├── usr/lib/lua/luci/{oaf_lite.lua,oaf_app_names.lua}
-    ├── usr/lib/lua/luci/i18n/oaf_status.zh-cn.lmo
-    └── usr/share/oaf_status/{vendors.json,i18n-base64/}
+├── root/                           # → 原样铺到 /
+│   ├── etc/config/oaf-lite
+│   ├── etc/init.d/oaf-lite
+│   ├── etc/uci-defaults/99-oaf-lite
+│   ├── etc/oaf-lite/nicknames.json
+│   ├── etc/fwxd/feature.local.cfg  # 项目自带的补充库（官方库按授权不入库）
+│   ├── usr/lib/lua/luci/{oaf_lite.lua,oaf_app_names.lua}
+│   ├── usr/lib/lua/luci/i18n/oaf_status.zh-cn.lmo
+│   └── usr/share/oaf_status/{vendors.json,i18n-base64/}
+├── tools/
+│   ├── build-apk.sh                # 从 SDK 单独编出 .apk（见下）
+│   ├── deploy-binary.sh            # 只换设备上的 /usr/bin/oaf-lite
+│   └── install-feature-lib.sh      # 给已刷好的设备补特征库
+├── scripts/sync-from-ponwrt.sh     # 从 ponwrt 上游同步同名文件
+└── .github/workflows/
+    ├── build-binary.yml            # CI 出裸二进制（秒级）
+    └── build-apk.yml               # CI 出完整 .apk（分钟级）
 ```
 
 装配用 `package.mk` 显式写死，不依赖 `feeds/luci/luci.mk` 的自动铺层：`Build/Prepare` 把 `src/` 摊到 `$(PKG_BUILD_DIR)`，`Build/Compile` 调 `src/Makefile` 的 `all`，`Package/install` 逐条 `$(CP)` 落 `htdocs/`→`/www`、`luasrc/`→`/usr/lib/lua/luci`、`root/`→`/`。
@@ -46,24 +57,70 @@ luci-app-oaf-lite/
 
 ## 引入到构建仓库
 
-在 `diy-part1.sh` 里加一块（`PKG_DIR` 是该脚本里已定义的 `package/custom`）：
+在 `diy-part1.sh` 末尾加一块（`PKG_DIR` 是该脚本里已定义的 `package/custom`，`clone()` 是它自带的函数）：
 
 ```sh
 # ╔══════════════════════════════════════════════════════════════════════╗
-# ║ [BLOCK-02] luci-app-oaf-lite（终端流量统计）                          ║
+# ║ [BLOCK-02a] luci-app-oaf-lite（终端流量统计）                         ║
 # ║ 关闭：BLOCK_02_OAF_LITE_ENABLE=false，或本块整体行首加 #               ║
 # ╚══════════════════════════════════════════════════════════════════════╝
 BLOCK_02_OAF_LITE_ENABLE=true
 if [ "$BLOCK_02_OAF_LITE_ENABLE" = "true" ]; then
   clone https://github.com/xxosdev/luci-app-oaf-lite "$PKG_DIR/luci-app-oaf-lite" main
+  # clone() 失败只打 warning 不中断，这里升级成硬失败，避免白跑两小时编译
+  if [ ! -f "$PKG_DIR/luci-app-oaf-lite/Makefile" ]; then
+    echo "::error::luci-app-oaf-lite 拉取失败或缺 Makefile"; exit 1
+  fi
 fi
 ```
 
-再在机型 `.config`（或 `diy-part2.sh`）里选中：
+再在 `diy-part2.sh`（`make defconfig` 之前）里选中：
+
+```sh
+sed -i '/^# CONFIG_PACKAGE_luci-app-oaf-lite is not set$/d' .config
+grep -q '^CONFIG_PACKAGE_luci-app-oaf-lite=y' .config \
+  || echo 'CONFIG_PACKAGE_luci-app-oaf-lite=y' >> .config
+```
+
+> `=y` 而不是 `=m`：固件要自带这个包，不能让人刷完机再手动装。
+
+---
+
+## 只编安装包（不用整机编译）
+
+本包是**纯用户态**（静态链接的 C 采样器 + Lua 页面 + 配置），所以能脱离固件单独出包。
+改页面、改采样逻辑、改配置时走这条路，几十秒到几分钟出包，不用动固件仓库。
+
+基座是 ImmortalWrt SNAPSHOT（`airoha/an7581`），官方发布对应 SDK：
 
 ```
-CONFIG_PACKAGE_luci-app-oaf-lite=y
+https://downloads.immortalwrt.org/snapshots/targets/airoha/an7581/
+  immortalwrt-sdk-airoha-an7581_gcc-14.4.0_musl.Linux-x86_64.tar.zst
 ```
+
+两条路，产出完全一样：
+
+| 方式 | 命令 | 耗时 |
+|---|---|---|
+| CI（推荐） | push 到 `main` 自动跑，产物在 Release `apk-latest` | 首次 ~10 分钟（含下 SDK），之后有缓存 |
+| 本地（Linux/WSL） | `tools/build-apk.sh ~/sdk` 或 `SDK_AUTO=1 tools/build-apk.sh` | 下 SDK ~2 分钟，编译几十秒 |
+
+产物路径：`bin/packages/aarch64_cortex-a53/base/luci-app-oaf-lite-<ver>-r<n>.apk`
+
+设备侧安装（**apk 基座**，本机型 `apk-tools 3.0.5`，没有 opkg）：
+
+```sh
+scp luci-app-oaf-lite-*.apk root@192.168.13.1:/tmp/
+ssh root@192.168.13.1 'apk add --allow-untrusted /tmp/luci-app-oaf-lite-*.apk'
+ssh root@192.168.13.1 '/etc/init.d/oaf-lite restart; rm -rf /tmp/luci-modulecache/*'
+```
+
+> 为什么 `--allow-untrusted`：本地/SDK 编出来的包没有 ImmortalWrt 的签名密钥。
+> 从官方仓库装的包不需要这个参数。
+>
+> 升级只需重跑一次 `apk add --allow-untrusted`（同包名高版本会覆盖）。
+> `PKG_RELEASE` 改了才会被识别成新版本 —— 只改代码不改 `PKG_RELEASE` 的话
+> `apk` 会认为「已经是这个版本」，得先 `apk del luci-app-oaf-lite`。
 
 ---
 
