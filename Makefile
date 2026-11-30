@@ -24,7 +24,9 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-oaf-lite
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=4
+# r5：在线时长判据改看 AP 关联状态、act/onl 跨重启恢复、新增采样器总开关。
+# 内容变了就升一格，否则固件里显示的还是 r4，跟上一版分不出谁是谁。
+PKG_RELEASE:=5
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_MAINTAINER:=xxosdev <https://github.com/xxosdev>
 
