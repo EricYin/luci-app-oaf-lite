@@ -222,32 +222,46 @@ function oafAppIconSrc(id) {
 			return (i === 0 ? v : v.toFixed(2)) + ' ' + u[i];
 		}
 
+		// 顶部只留「这些数字不能当真」的警告；WAN 整机累计跟警告没关系，
+		// 挪到表格下方常显 —— 以前它挂在 parts 里，一切正常就直接 return，
+		// 永远轮不到显示。
 		function renderOffloadNote(d) {
 			var box = document.getElementById('oaf_offload_note');
-			if (!box || !d) return;
+			var ref = document.getElementById('oaf_wan_ref');
+			if (!d) return;
 			var parts = [];
 			if (Number(d.stats_reliable) === 0) {
 				parts.push('<b>硬件加速（PPE）正在接管转发</b>：当前表项 '
-					+ (Number(d.ppe_flows) || 0) + ' 条'
-					+ (Number(d.npu_attached) ? '，已挂 NPU' : '，NPU 未挂载 → 没有硬件计数')
-					+ '。下表每台设备的「上行/下行速率」「流量」<b>只统计没被卸载的零碎流量</b>，'
-					+ '实测会低 2~3 个数量级，不要用它们判断谁在占带宽。');
+					+ (Number(d.ppe_flows) || 0) + ' 条，但没拿到硬件每流计数'
+					+ '（PPE 未挂上 NPU）。下表每台设备的「上行/下行速率」「流量」'
+					+ '<b>只含没被卸载的零碎流量</b>，会比实际低很多，'
+					+ '不要用它们判断谁在占带宽。');
 			}
 			if (Number(d.feature_ok) === 0) {
 				parts.push('特征库未安装（应为 <code>/etc/fwxd/feature.cfg</code>），'
 					+ '所以「应用」列统一显示「未识别」。');
 			}
-			if (!parts.length) { box.style.display = 'none'; return; }
-			if (d.wan_if) {
-				parts.push('WAN（' + d.wan_if + '）真实累计：<b>↓ ' + oafFmtBytes(d.wan_rx)
-					+ '</b> / <b>↑ ' + oafFmtBytes(d.wan_tx) + '</b>　本次开机以来，'
-					+ 'MAC 层计数，不受卸载影响。');
+			if (box) {
+				if (parts.length) {
+					box.innerHTML = '<div style="border-left:3px solid #BA7517;'
+						+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 12px;'
+						+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
+						+ parts.join('<br>') + '</div>';
+					box.style.display = '';
+				} else {
+					box.style.display = 'none';
+				}
 			}
-			box.innerHTML = '<div style="border-left:3px solid #BA7517;'
-				+ 'background:rgba(186,117,23,.10);padding:10px 14px;margin:0 0 12px;'
-				+ 'border-radius:6px;font-size:13px;line-height:1.7;">'
-				+ parts.join('<br>') + '</div>';
-			box.style.display = '';
+			if (ref) {
+				if (d.wan_if) {
+					ref.innerHTML = 'WAN（' + d.wan_if + '）累计 ↓ ' + oafFmtBytes(d.wan_rx)
+						+ ' / ↑ ' + oafFmtBytes(d.wan_tx)
+						+ '　本次开机以来，MAC 层计数，不受硬件卸载影响';
+					ref.style.display = '';
+				} else {
+					ref.style.display = 'none';
+				}
+			}
 		}
 
 		function loadSystemBaseInfo(callback) {
@@ -2140,6 +2154,9 @@ function oafAppIconSrc(id) {
 		<div id="user_status_cards" class="user-card-grid" style="display: none;"></div>
 		
 		<div id="pagination" style="margin-top: 20px;"></div>
+
+		<div id="oaf_wan_ref" style="display: none; margin-top: 16px; padding-top: 10px;
+			text-align: center; font-size: 12px; color: #999; line-height: 1.6;"></div>
 		
 	</div>
 </div>

@@ -1223,8 +1223,9 @@ function M.offload_status()
 	if fw then
 		local raw = fw:read("*a") or ""
 		fw:close()
-		-- 硬件卸载和软件 flowtable 都会让 conntrack 停在卸载那一刻，
-		-- 对「每流数字可不可信」是同一件事
+		-- 卸载（硬件 hw 还是软件 flowtable）都会让 conntrack 停在卸载那一刻，
+		-- 所以「数字可不可信」得先看有没有卸载在跑；至于硬件每流统计能不能把
+		-- 这部分补回来，由后面的 npu_attached 判断。
 		if raw:match("option%s+flow_offloading_hw%s+['\"]?1")
 			or raw:match("option%s+flow_offloading%s+['\"]?1") then
 			st.hw_offload = 1
@@ -1236,7 +1237,15 @@ function M.offload_status()
 		if fh then fh:close(); st.feature_ok = 1; break end
 	end
 
-	if st.hw_offload == 1 and st.ppe_flows > 0 then
+	-- 每流数字可不可信，看「硬件有没有把每流字节报上来」，不是看表项数：
+	--   npu_attached=1 → PPE 挂在 NPU 上，FLOW_STATS 的 SRAM 统计槽在分配与回读，
+	--     C 侧 ppe_take() 有真值，页面上的数取 max(conntrack, PPE, per-station)，
+	--     实测对 WAN 口 99.1%，可以当真。
+	--   npu_attached=0 → 991 的 CPU 直编路径，foe_entry_get_stats() 恒 0；
+	--     被卸载的流在 DESTROY 时也不吐字节，只剩没卸载的零碎残值。
+	-- 旧判据只问「卸载开着 && 表项 > 0」，那是 992 之前的世界 —— 会把已经
+	-- 拿到硬件计数的机器也判成不可信，页面于是常年挂一条与事实相反的警告。
+	if st.hw_offload == 1 and st.ppe_flows > 0 and st.npu_attached == 0 then
 		st.stats_reliable = 0
 	end
 
