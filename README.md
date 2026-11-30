@@ -242,9 +242,15 @@ option feature '/etc/fwxd/feature.cfg'
 
 ---
 
-## 已验证（2026-11-29）
+## 已验证
 
-- 推送到 https://github.com/xxosdev/luci-app-oaf-lite（main 分支，603 文件）
+- 推送到 https://github.com/xxosdev/luci-app-oaf-lite（main 分支）
 - 匿名访问 OK（`raw.githubusercontent.com` 返回 200）→ 构建仓库可以不带令牌直接 clone
 - 索引行尾：文本 LF、`.png`/`.lmo` 标 binary；四个可执行文件 100755
-- ⚠️ 未经交叉编译验证：本机没有 gcc/OpenWrt 工具链，`src/*.c` 只做过静态核对（未改动上游代码）
+- **交叉编译已验证**：`aarch64-linux-musl-cc -O2 -Wall -Wextra -std=gnu99 -static`
+  零警告；设备上跑的就是这个二进制（`md5` 与本地构建一致）
+- **上机验证（2026-11-30，设备 192.168.13.1，ImmortalWrt SNAPSHOT）**：
+  `--selftest` 0 失败；记账对 WAN 口 99.1%（845 Mbps 四并发 60 秒），
+  扣掉以太网帧头后层内误差 0.05~0.3%；空闲内存 `VmHWM == VmRSS ≈ 3.4 MB`
+- **未验证**：`build-apk.yml` 这条 SDK 出包路径（2026-11-30 新增，
+  首次 CI 运行后才能确认；基座 SDK 的 feeds 若变动可能要调）
