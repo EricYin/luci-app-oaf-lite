@@ -641,6 +641,12 @@ static void day_restore(void)
                     }
                 }
 
+                /* 今天的在线/活跃秒数。 */
+                q = strstr(p, "\"act\":");
+                if (q && q < lim) c->day_active = strtod(q + 6, NULL);
+                q = strstr(p, "\"onl\":");
+                if (q && q < lim) c->day_online = strtod(q + 6, NULL);
+
                 /* 24 小时分段：write_day() 里是定长 24 个 {"up":N,"down":N}，
                  * 不缺项，所以按下标直接对位。不恢复它的话，重启前那几个小时
                  * 的柱子会整排归零，跟「总量接回来了」自相矛盾。 */
@@ -2022,19 +2028,30 @@ void acct_hnat_poll(time_t now)
 void acct_settle(double dt)
 {
     int i, j, h = hour_idx(G.now);
+    int online;
     if (h < 0 || h > 23) h = 0;
     for (i = 0; i < G.n_clients; i++) {
         client_t *c = &G.clients[i];
         if (c->round_bytes >= OL_ACTIVE_MIN) c->day_active += dt;
-        /* 在线 = 这一刻真的有活跃连接，或者这一刻真的在走字节。
+        /* 在线 = 这一刻真的在线。
          *
          * 这里原来写的是 `c->flows > 0 || c->day_active > 0`，而 day_active 是
          * 当天累计值：只要设备当天传过一个字节，这个条件就永远成立，于是设备
          * 早就断电离线了，day_online 还在每秒往上加，一天能涨满 24 小时。
-         * 改成看「当前拍」的信号：有活连接（flows）或这一拍有字节（round_bytes，
-         * 每拍末尾会被清零），离线后自然停止累加。
-         * 只保留 flow 一个条件会让「连着但闲着」的设备不算在线，所以两个都看。 */
-        if (c->flows > 0 || c->round_bytes >= OL_ACTIVE_MIN) c->day_online += dt;
+         *
+         * 现在的判据分两类，因为两类的「在线」含义不同：
+         *   - 无线终端：看 AP 的关联状态（wifi_sta_online）。手机关机后
+         *     conntrack 条目还要挂 7440 秒（nf_conntrack_tcp_timeout_established
+         *     = 2 小时 4 分），拿 flows 当在线能把这两小时全算进去 —— 这是
+         *     「在线时长很假」的主要来源。
+         *   - 有线终端：没有关联表可看，只能沿用 flows / 本拍字节。
+         *
+         * 关机后立刻停表，是「在线时长」这个数字唯一说得通的定义。 */
+        if (c->is_wifi)
+            online = wifi_sta_online(c->mac);
+        else
+            online = (c->flows > 0 || c->round_bytes >= OL_ACTIVE_MIN);
+        if (online) c->day_online += dt;
         if (c->apps) {
             for (j = 0; j < c->n_apps; j++) {
                 app_stat_t *a = &c->apps[j];
@@ -2581,6 +2598,9 @@ static void write_day(sb_t *b)
         sb_add(b, ",\"url\":"); sb_jstr(b, c->host);
         sb_add(b, ",\"url_ts\":%s,\"hours\":", N((uint64_t)c->host_ts));
         sb_buckets(b, c->hours);
+        /* 在线/活跃时长同样是「今天累计」，重启后从头开始就明显不对：
+         * 用户看到的是「我今天明明用了一整天，页面只有 8 分钟」。 */
+        sb_add(b, ",\"act\":%.0f,\"onl\":%.0f", c->day_active, c->day_online);
         sb_add(b, "}");
     }
     sb_add(b, "],\"apps\":{");

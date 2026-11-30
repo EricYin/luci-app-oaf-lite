@@ -291,6 +291,7 @@ int         acct_selftest(void);
  * 方向约定、以及为什么用 WAN 增量做预算上限）。 */
 int  wifi_poll(void);       /* 扫一拍；<0 表示不可用 */
 int  wifi_take(const char *mac, uint64_t *up, uint64_t *down);
+int  wifi_sta_online(const char *mac);   /* 1 = 这一拍还关联着 */
 int  wifi_ready(void);
 int  wifi_station_count(void);
 

@@ -206,3 +206,24 @@ int wifi_take(const char *mac, uint64_t *up, uint64_t *down)
 
 int wifi_ready(void) { return ready == 1; }
 int wifi_station_count(void) { return sta_n; }
+
+/* 这个 MAC 现在有没有关联在这个 AP 上。
+ *
+ * 和 wifi_take() 的区别：take 问的是「这一拍有没有字节增量」，这里问的是
+ * 「人还在不在」。两者不能混用 —— 一台连着的手机可能一整分钟没有增量，
+ * 而一台已经关机的手机，它的 conntrack 条目还能挂 7440 秒（两个多小时），
+ * 拿 flows > 0 当在线会把这两小时一起算进上网时长。
+ *
+ * miss 由 wifi_poll() 每拍 ++，读到时 miss == 0 就是这一拍扫到它了。
+ * 返回 0 既表示「没关联」也表示「压根不是无线站点」，调用方先用
+ * client_t.is_wifi 区分，别拿它判断有线终端。 */
+int wifi_sta_online(const char *mac)
+{
+    char key[18];
+    wifi_sta_t *s;
+
+    if (!mac || !*mac || ready != 1) return 0;
+    mac_upper(mac, key, sizeof(key));
+    s = sta_find(key, 0);
+    return (s && s->miss == 0) ? 1 : 0;
+}
