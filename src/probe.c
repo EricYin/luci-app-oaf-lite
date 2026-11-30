@@ -408,30 +408,48 @@ int probe_parse_frame(const uint8_t *buf, int len, probe_result_t *r)
  * feature library assigned. This is what makes "the app list is all 未识别"
  * diagnosable: you can tell whether no SNI was captured at all, or whether
  * SNI was captured but the domains simply are not in the private library.
- * Written to hosts.json on every full snapshot (10 s), capped at 128 rows.
- */
-#define SEEN_MAX 128
-typedef struct { char host[OL_MAX_HOST]; int appid, hits; } seen_t;
+ * Written to hosts.json on every full snapshot (10 s).
+ *
+ * 2026-11-30：这里原来是 `if (n_seen >= SEEN_MAX) return;` —— 抓满就再也不收，
+ * 于是 hosts.json 变成「开机后头 128 个域名」的凝固快照，matched 也永远不再
+ * 变化。一台机器一天能碰到几百个域名，恰恰在最需要它的长时间跑机场景里失效：
+ * 排查无线终端不显示应用时，想看的那条 alt1-mtalk.google.com 就被挡在外面
+ * （当时 total 正好等于上限 128）。
+ * 现在改成「满了就淘汰衰落后最弱的」：hits 最少、且最久没再出现的先走。
+ * 高频域名（DNS 心跳、常驻 CDN）会一直留着，一次性域名自然被挤掉。 */
+#define SEEN_MAX 256
+typedef struct { char host[OL_MAX_HOST]; int appid, hits; unsigned seq; } seen_t;
 static seen_t seen[SEEN_MAX];
 static int n_seen;
+static unsigned seen_tick;
 
 void probe_note_host(const char *host, int appid)
 {
-    int i;
+    int i, victim = 0;
     if (!host || !*host) return;
     for (i = 0; i < n_seen; i++) {
         if (strcasecmp(seen[i].host, host) == 0) {
             seen[i].hits++;
+            seen[i].seq = ++seen_tick;
             if (appid > 0) seen[i].appid = appid;
             return;
         }
     }
-    if (n_seen >= SEEN_MAX) return;
-    strncpy(seen[n_seen].host, host, sizeof(seen[n_seen].host) - 1);
-    seen[n_seen].host[sizeof(seen[n_seen].host) - 1] = '\0';
-    seen[n_seen].appid = appid;
-    seen[n_seen].hits = 1;
-    n_seen++;
+    if (n_seen < SEEN_MAX) {
+        victim = n_seen++;
+    } else {
+        /* 满表：淘汰 hits 最少的；hits 相同时淘汰最久没被见过的（seq 最小）。 */
+        for (i = 1; i < SEEN_MAX; i++) {
+            if (seen[i].hits < seen[victim].hits) victim = i;
+            else if (seen[i].hits == seen[victim].hits &&
+                     seen[i].seq < seen[victim].seq) victim = i;
+        }
+    }
+    strncpy(seen[victim].host, host, sizeof(seen[victim].host) - 1);
+    seen[victim].host[sizeof(seen[victim].host) - 1] = '\0';
+    seen[victim].appid = appid;
+    seen[victim].hits = 1;
+    seen[victim].seq = ++seen_tick;
 }
 
 void probe_write_hosts(const char *dir)

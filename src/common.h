@@ -15,6 +15,9 @@
 #define OL_MAX_FLOWS      8192
 #define OL_MAX_CLIENTS    256
 #define OL_MAX_APPS       64        /* per client, lazily allocated */
+/* 无归因字节的权重槽数（acct.c: appw_*）。一台终端同时在用的应用一般不超过
+ * 十来个，12 个槽够摊；槽满时淘汰衰落后最弱的那个。 */
+#define OL_APPW_SLOTS     12
 #define OL_MAX_RULES      4096
 #define OL_MAX_NAMES      1200
 #define OL_MAX_CLASSES    64
@@ -155,6 +158,30 @@ typedef struct {
     uint64_t sta_up, sta_down;
     /* PPE 每流硬件的累计值（有线终端走这里，见 ppe.c） */
     uint64_t ppe_up, ppe_down;
+    /* ---- 无归因字节的权重表（acct.c: appw_bump / appw_spread）----------
+     * 无线终端的流量走 WED/WHNAT 硬件快路径，包不进 CPU、不经过 netfilter：
+     * conntrack 里没有它的流（实测 7.0 GB 的终端 0 条），PPE 表项 etype=00c1
+     * 的 bytes 恒 0（实测 20 秒涨 206 KB，表项合计一直 0）。字节只能来自
+     * wifi.c 的 per-station 计数 —— 那是 MAC 级累计值，没有五元组、没有域名。
+     *
+     * 所以这批字节进 acct_sync() 时 appid 恒为 0，只能记「未识别」。这里给每台
+     * 终端维护一张「最近认出过哪些应用」的权重表：probe 每认出一条新连接
+     * +OL_APPW_BUMP，conntrack 认到的字节按 KB 折算加权重，权重每
+     * OL_APPW_HALF 秒减半。硬件增量到达时按权重比例摊给这些应用，
+     * 摊不出去的（表里空）仍然老老实实记「未识别」。
+     *
+     * 只影响归因分布，一个字节也不多记：分摊总和恒等于原增量。 */
+    struct {
+        int      id;
+        uint32_t w;
+        time_t   ts;
+        /* 分摊的进位残数。每拍增量常常只有几百字节，而权重总和在几千量级，
+         * 直接整除会把小增量全截成 0、零头堆给权重最大的那个 —— 空闲终端
+         * 的心跳流量就会长期单方向偏给某个应用。这里按 Bresenham 方式把
+         * 不足一份的余数留到下一拍继续累，长期严格成比例。 */
+        uint64_t fu, fd;
+    } appw[OL_APPW_SLOTS];
+    int      n_appw;
     /* 上一拍看到的硬件累计值，只为了算「本拍硬件增量」打日志 */
     uint64_t hw_seen_up, hw_seen_down;
     int      is_wifi;

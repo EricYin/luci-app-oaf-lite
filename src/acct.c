@@ -678,6 +678,13 @@ static int host_is_external(const char *h)
     return 1;
 }
 
+/* 定义在 account() 那一节（见「无归因字节的权重表」），acct_bind_flow 要先用。
+ * 三个常量放这儿是因为 acct_bind_flow 就在下面，不能等定义处再展开。 */
+#define OL_APPW_BUMP   256      /* 一条新连接认出来的权重 */
+#define OL_APPW_HALF   600      /* 权重半衰期：10 分钟 */
+#define OL_APPW_MAX    0x00ffffffu
+static void appw_bump(client_t *c, int appid, uint32_t w);
+
 /* Remember the last hostname a client was seen talking to. The page's URL
  * column needs "what is this device visiting right now", which the OAF build
  * took from fwx; oaf-lite has to keep it itself. Only the newest hostname is
@@ -737,7 +744,14 @@ void acct_bind_flow(const probe_result_t *r)
      * 这些流至少能显示成「misc-cdn.example.com 23 MB」，补一条规则就归类。 */
     if (r->host[0] && r->remote_ip[0])
         acct_cache_dns(r->remote_ip, r->host);
-    if (r->appid > 0 && f->appid == 0) f->appid = r->appid;
+    if (r->appid > 0 && f->appid == 0) {
+        f->appid = r->appid;
+        /* 每认出一条新连接给一次权重。这是无线终端唯一拿得到的「活跃度」
+         * 信号：WED 接管后 conntrack 报不上字节，但首包照样会路过 CPU，
+         * SNI / DNS 照样能认出应用。真正有字节的那部分由 appw_spread()
+         * 按这个权重摊下去。 */
+        appw_bump(client_get(f->mac, 1), r->appid, OL_APPW_BUMP);
+    }
     if (r->proto_fixed) {
         /* A RST at teardown is not a failed connection when we already know
          * what the flow was. Keep the earlier, more specific label. */
@@ -895,38 +909,185 @@ static int parse_ct_line(const char *line, ct_rec_t *o)
     return 1;
 }
 
-static void account(const char *mac, uint64_t du, uint64_t dd,
-                    int appid, int proto, int fam, time_t ts)
+/* ---- 无归因字节的权重表 ------------------------------------------------
+ *
+ * 背景（2026-11-30 实测，AN7581 + mt7915e wed_enable=Y）：
+ *   无线终端 192.168.13.215 今日 7207 MB，/proc/net/nf_conntrack 里 **0 条**；
+ *   另一台 Mi-10 今日 345 MB，conntrack 6 条合计 0.1 MB，
+ *   PPE 里它们全是 etype=00c1、packets=0 bytes=0（20 秒内 station_tx 涨了
+ *   206 KB，同 MAC 的表项合计一直是 0）。
+ *   —— 也就是说 WiFi 的字节只有 wifi.c 的 per-station 计数一个来源，而那是
+ *   MAC 级累计值，没有任何五元组。这批字节进 acct_sync() 时 appid 恒为 0，
+ *   于是整台手机的应用列永远空白，流量 100% 落在「未识别」。
+ *
+ * 这里补一层归因：给每台终端记「最近认出过哪些应用、各有多重」，硬件增量
+ * 到达时按权重摊下去。权重有两个来源——
+ *   1) probe 认出一条新连接：+OL_APPW_BUMP。这是无线侧唯一拿得到的活跃度
+ *      信号（实测 hosts.json 里 mtalk.google.com 152 次、carwith.link.miui.com
+ *      7 次，说明无线首包确实能采到，只是字节不走那条路）。
+ *   2) conntrack 真报上来字节时，按 KB 折算加成（有上限）。有线的 PPE 直通流
+ *      靠这一条，因为有线 conntrack 的字节是滞后回写而不是完全没有。
+ * 权重每 OL_APPW_HALF 秒减半，所以它跟的是「最近在用什么」，不是「今天用过
+ * 什么」——一台机器早上刷视频、下午只挂微信，下午的字节不该还记到视频头上。
+ *
+ * 关键约束：只改分布，不改总量。分摊总和恒等于原增量（除不尽的零头补给权重
+ * 最大的那个），客户端合计、小时合计、协议合计、全局合计都由 account_totals()
+ * 记一次，和走 conntrack 那条路完全一致。
+ *
+ * 常量 OL_APPW_BUMP / OL_APPW_HALF / OL_APPW_MAX 定义在 acct_bind_flow 之前
+ * （那个函数也要用），改动它们请看那一段的说明。
+ */
+
+static uint32_t appw_decay(uint32_t w, time_t ts, time_t now)
 {
-    client_t *c = client_get(mac, 1);
-    app_stat_t *a;
-    int ai, h;
-    if (!c || (du == 0 && dd == 0)) return;
-    h = hour_idx(ts);
+    long d = (long)(now - ts);
+    int n = 0;
+    if (d <= 0) return w;
+    while (d >= OL_APPW_HALF && w && n < 32) { w >>= 1; d -= OL_APPW_HALF; n++; }
+    return w;
+}
+
+static void appw_bump(client_t *c, int appid, uint32_t w)
+{
+    int i, victim = 0;
+    time_t now = G.now ? G.now : time(NULL);
+
+    if (!c || appid <= 0 || !w) return;
+    for (i = 0; i < c->n_appw; i++) {
+        if (c->appw[i].id != appid) continue;
+        c->appw[i].w = appw_decay(c->appw[i].w, c->appw[i].ts, now) + w;
+        if (c->appw[i].w > OL_APPW_MAX) c->appw[i].w = OL_APPW_MAX;
+        c->appw[i].ts = now;
+        return;
+    }
+    if (c->n_appw >= OL_APPW_SLOTS) {
+        for (i = 1; i < c->n_appw; i++) {
+            uint32_t a = appw_decay(c->appw[i].w, c->appw[i].ts, now);
+            uint32_t b = appw_decay(c->appw[victim].w, c->appw[victim].ts, now);
+            if (a < b || (a == b && c->appw[i].ts < c->appw[victim].ts)) victim = i;
+        }
+    } else {
+        victim = c->n_appw++;
+    }
+    c->appw[victim].id = appid;
+    c->appw[victim].w  = w;
+    c->appw[victim].ts = now;
+    c->appw[victim].fu = 0;
+    c->appw[victim].fd = 0;
+}
+
+/* 客户端级的总量：up/down、24 小时、双栈、协议、轮次、全局。
+ * 从 account() 拆出来，是为了让「按权重分摊」那条路能复用同一段记账，
+ * 避免两份代码算出两个总量。 */
+static void account_totals(client_t *c, uint64_t du, uint64_t dd,
+                           int proto, int fam, time_t ts)
+{
+    int h = hour_idx(ts);
+
     if (h < 0 || h > 23) h = 0;
     c->up += du; c->down += dd;
     c->tick_up += du; c->tick_down += dd;
     c->hours[h].up += du; c->hours[h].down += dd;
     if (fam == 6) { c->up6 += du; c->down6 += dd; }
-    ai = app_get(c, appid);
-    if (ai >= 0) {
-        a = &c->apps[ai];
-        a->up += du; a->down += dd;
-        a->hours[h].up += du; a->hours[h].down += dd;
-        c->round_appbytes[ai] += du + dd;
-    }
+    if (proto < 0 || proto >= PROTO_MAX) proto = PROTO_OTHER;
     c->proto[proto].up += du;
     c->proto[proto].down += dd;
     /* Per-hour protocol bytes for the stacked-bar chart in the protocol tab.
      * Same hour bucket h used for apps/clients, so all charts line up. */
-    if (h >= 0 && h < 24) {
-        c->proto_hours[proto][h].up += du;
-        c->proto_hours[proto][h].down += dd;
-    }
+    c->proto_hours[proto][h].up += du;
+    c->proto_hours[proto][h].down += dd;
     c->round_bytes += du + dd;
     G.total_up += du; G.total_down += dd;
     G.hours[h].up += du; G.hours[h].down += dd;
     G.proto[proto].up += du; G.proto[proto].down += dd;
+}
+
+static void account_app(client_t *c, int appid, uint64_t du, uint64_t dd, time_t ts)
+{
+    app_stat_t *a;
+    int ai, h = hour_idx(ts);
+
+    if (h < 0 || h > 23) h = 0;
+    ai = app_get(c, appid);
+    if (ai < 0) return;
+    a = &c->apps[ai];
+    a->up += du; a->down += dd;
+    a->hours[h].up += du; a->hours[h].down += dd;
+    c->round_appbytes[ai] += du + dd;
+}
+
+/* 把一笔没有归因的字节按权重摊给这台终端最近用过的应用。
+ * 返回 1 = 已记账（调用方不要再记「未识别」）；0 = 表里没有可用权重，
+ * 交回调用方按原样记 appid 0。 */
+static int appw_spread(client_t *c, uint64_t du, uint64_t dd,
+                       int proto, int fam, time_t ts)
+{
+    uint32_t w[OL_APPW_SLOTS];
+    uint64_t tot = 0, ru = du, rd = dd;
+    uint32_t topw = 0;
+    int i, n = 0, top = -1;
+
+    if (!c) return 0;
+    for (i = 0; i < c->n_appw && i < OL_APPW_SLOTS; i++) {
+        w[i] = appw_decay(c->appw[i].w, c->appw[i].ts, G.now);
+        if (!w[i]) continue;
+        tot += w[i];
+        n++;
+        if (w[i] > topw) { topw = w[i]; top = i; }
+    }
+    if (!n || !tot || top < 0) return 0;
+
+    account_totals(c, du, dd, proto, fam, ts);
+    for (i = 0; i < c->n_appw && i < OL_APPW_SLOTS; i++) {
+        uint64_t su, sd, nu, nd;
+        int ai;
+        if (!w[i]) continue;
+        /* 整数部分各拿一份；分数部分连上一拍的残数一起算，够一份就进位。
+         * 「先除后乘」是为了 du 到 10^10 量级时不溢出 64 位。 */
+        su = (du / tot) * w[i];
+        sd = (dd / tot) * w[i];
+        nu = ((du % tot) * (uint64_t)w[i]) + c->appw[i].fu;
+        nd = ((dd % tot) * (uint64_t)w[i]) + c->appw[i].fd;
+        su += nu / tot;  c->appw[i].fu = nu % tot;
+        sd += nd / tot;  c->appw[i].fd = nd % tot;
+        ai = app_get(c, c->appw[i].id);
+        if (ai < 0) continue;            /* 应用槽满了，这部分退给零头 */
+        c->apps[ai].up += su;
+        c->apps[ai].down += sd;
+        c->round_appbytes[ai] += su + sd;
+        ru -= su;
+        rd -= sd;
+    }
+    /* 除不尽的零头（含 app_get 失败漏掉的）补给权重最大的那个，
+     * 保证各应用合计精确等于客户端合计 —— 页面上应用占比加起来必须是 100%。 */
+    if (ru || rd) {
+        int ai = app_get(c, c->appw[top].id);
+        if (ai >= 0) {
+            c->apps[ai].up += ru;
+            c->apps[ai].down += rd;
+            c->round_appbytes[ai] += ru + rd;
+        } else {
+            account_app(c, 0, ru, rd, ts);   /* 兜底：宁可记未识别也别吞字节 */
+        }
+    }
+    return 1;
+}
+
+static void account(const char *mac, uint64_t du, uint64_t dd,
+                    int appid, int proto, int fam, time_t ts)
+{
+    client_t *c = client_get(mac, 1);
+    if (!c || (du == 0 && dd == 0)) return;
+    account_totals(c, du, dd, proto, fam, ts);
+    account_app(c, appid, du, dd, ts);
+    /* conntrack 认出来的字节也折算成权重：一条 4 MB 的流约等于 16 次「认出
+     * 新连接」。有上限，否则一条 8 GB 的下载会把权重顶成天文数字，把同一台
+     * 机器上别的应用全挤成 0.1%。 */
+    if (appid > 0) {
+        uint64_t b = du + dd;
+        uint32_t w = b >= (4u << 20) ? 4096u : (uint32_t)(b >> 10);
+        appw_bump(c, appid, w ? w : 1);
+    }
 }
 
 /* 没有基线时的全量记账要有个天花板。
@@ -993,8 +1154,11 @@ static int ct_trust_destroy_bytes(const ct_rec_t *o, int destroy)
  * 取大之后与到达顺序无关，也不需要「欠账」这种事后冲销的状态：
  * 显示总量恒等于 max(ct, hw)，永远不会超过两路里更好的那一个。
  *
- * 归因由先到的那一路给：conntrack 先到就带 appid/proto；硬件先到就先记
- * 一笔「未识别」，等 conntrack 补上来时取大值不变，不会再记字节。 */
+ * 归因：conntrack 先到就带 appid/proto，硬件先到就只有字节。2026-11-30 之前
+ * 这里的做法是「硬件先到就先记一笔未识别，取大之后不再补」——对**无线**终端
+ * 等于永久放弃归因，因为 WED 接管后 conntrack 根本报不上字节（实测一台
+ * 7.0 GB 的手机在 conntrack 里 0 条）。现在硬件那一路的字节改由
+ * appw_spread() 按权重摊给该终端最近认出过的应用，摊不了才记未识别。 */
 static void acct_sync(client_t *c, int appid, int proto, int fam, time_t ts)
 {
     uint64_t hu, hd, wu, wd, du, dd;
@@ -1011,6 +1175,10 @@ static void acct_sync(client_t *c, int appid, int proto, int fam, time_t ts)
     if (!du && !dd) return;
     dbg_push_up   += du;
     dbg_push_down += dd;
+    /* appid == 0 说明这笔增量没有归因，来源只可能是硬件计数器（PPE/per-station）。
+     * 无线终端全部字节都走这条路，所以这里不摊就等于整台手机的流量都进
+     * 「未识别」——见 appw_spread() 上面的长注释。摊不了就按原样记 0。 */
+    if (appid == 0 && appw_spread(c, du, dd, proto, fam, ts)) return;
     account(c->mac, du, dd, appid, proto, fam, ts);
 }
 
