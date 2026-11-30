@@ -279,7 +279,20 @@ int main(int argc, char **argv)
             double target = fast ? (double)active_sec : (double)idle_sec;
             double spent = ol_wall() - t0;
             double left = target - spent;
-            if (left > 0) wait_round(left);
+            /* PPE 表项不能跟着快照节奏读：两次读之间跑完并被回收的表项，
+             * 那段字节就永久丢了（实测 3 秒节奏下 25 秒窗口只记到 64%）。
+             * 但读一次很贵 —— 内核要生成整张 4096 项的表，实测单次
+             * 200~250 ms 的 sys 时间；0.25 秒一读等于吃满一个核。所以按
+             * 活跃度调频：有人在跑流量时 1 秒一读，空闲 5 秒一读。 */
+            double ppe_iv = ppe_busy() ? PPE_POLL_BUSY : PPE_POLL_IDLE;
+            while (left > 0) {
+                double slice = left > ppe_iv ? ppe_iv : left;
+                wait_round(slice);
+                left -= slice;
+                ppe_poll();
+                /* 一拍读完再决定下一次的间隔：这一拍有字节就立刻转快 */
+                ppe_iv = ppe_busy() ? PPE_POLL_BUSY : PPE_POLL_IDLE;
+            }
         }
     }
     ol_log("oaf-lite stopping");

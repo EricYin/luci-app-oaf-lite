@@ -141,14 +141,21 @@ typedef struct {
     /* ---- per-station 对账（wifi.c）-----------------------------------
      * tick_*：本拍 conntrack 已经给这个客户端记了多少，account() 里累加，
      *         acct_snapshot() 开头清零。
-     * recon_*：本拍需要补记的差额（硬件增量 - tick_*），在 wifi_reconcile()
-     *         的第一遍算出来存这里，第二遍按 WAN 预算比例应用。
-     * sta_up/sta_down：硬件累计值，只用于自检和日志，不参与记账。 */
+     * recon_*：本拍需要补记的差额，在 wifi_reconcile() 第一遍算出来存这里，
+     *          第二遍按 WAN 预算比例应用。
+     * ct_xxx / top_xxx：**自启动以来的累计值**，对账要的是累计口径而不是逐拍差分
+     *         —— 逐拍做差时，conntrack 先记到、硬件后到（或反过来），同一份
+     *         字节就会被记两遍；累计口径恒有「总量 = max(ct, hw)」。
+     * hw_*：硬件累计（sta_* 无线 per-station，ppe_* 有线每流），两路取大。 */
     uint64_t tick_up, tick_down;
     uint64_t recon_up, recon_down;
+    uint64_t ct_up, ct_down;      /* conntrack 累计记账量 */
+    uint64_t top_up, top_down;    /* 对账补入量累计 */
     uint64_t sta_up, sta_down;
-    /* PPE 每流硬件的累计值（有线终端走这里，见 ppe.c），同样只用于自检 */
+    /* PPE 每流硬件的累计值（有线终端走这里，见 ppe.c） */
     uint64_t ppe_up, ppe_down;
+    /* 上一拍看到的硬件累计值，只为了算「本拍硬件增量」打日志 */
+    uint64_t hw_seen_up, hw_seen_down;
     int      is_wifi;
 } client_t;
 
@@ -270,6 +277,18 @@ int  ppe_poll(void);        /* 扫一拍 entries；1 = 本次读到了表项 */
 int  ppe_take(const char *ip, uint64_t *up, uint64_t *down);
 int  ppe_ready(void);
 int  ppe_entry_count(void);
+int  ppe_busy(void);        /* 最近一拍还在涨字节 -> 有人在跑流量 */
+/* PPE 轮询节奏。关键约束是**读一次很贵**：内核要把整张表（4096 个桶、
+ * 实测 18 KB 文本）生成一遍，实测单次 200~250 ms，几乎全是 sys 时间。
+ * 所以「切得越细越准」是错的 —— 0.25 秒一读等于把一个核吃满（实测空闲
+ * 都有 45%），而转发性能是硬约束。
+ *
+ * 折中：按活跃度调频。有人在跑流量时 1 秒一读（约 20% 一个核，这时本来
+ * 就在跑满带宽，相对影响最小），空闲时 5 秒一读。精度上 1 秒够用：真正
+ * 会丢的是「两次读之间生灭」的流，这种流在满速下载里几乎不存在，日常
+ * 浏览的短流字节也很小。 */
+#define PPE_POLL_BUSY  1.0
+#define PPE_POLL_IDLE  5.0
 /* acct.c 注入：判断某个 IP 是否本机 LAN 客户端（PPE 表项两头只有一侧是）。 */
 extern int (*ppe_is_client_ip)(const char *ip);
 

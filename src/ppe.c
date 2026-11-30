@@ -24,9 +24,16 @@
  *
  * ── 计数口径 ─────────────────────────────────────────────────────────────
  * 表项会被回收再分配给别的流，bytes 归零重来。所以不能累加「表项合计」，
- * 只能按表项下标做增量：
- *   - 下标槽里记的指纹相同且 bytes 没变小时 → 增量 = bytes - last
- *   - 指纹变了（换流了）或 bytes 变小了（回收了）→ 增量 = bytes 整份
+ * 只能按**流指纹**（orig+new 两串的 FNV）做增量：
+ *   - 指纹查得到、且 bytes 没变小 → 增量 = bytes - last
+ *   - 指纹查不到、或 bytes 变小了（同一五元组重开）→ 整份算新量
+ *
+ * 这里踩过的坑：最早按下标（idx & 1023）记状态，注释写「表项下标是 16 位
+ * 内的小整数」——错的。AN7581 这张表有 4096 个下标（实测最大 0xfec），
+ * 低位掩码让两条互不相干的流抢同一个槽，每拍都当成换流、整份重记。
+ * 实测 60 秒窗口里一台机器的下行累出 47 GB（WAN 只有 3.9 GB）。
+ * 改按指纹之后，撞槽不存在，表项被重新散列换了下标也能接着算。
+ *
  * 首次扫描只记录基线不计数（否则刚启动就把现存表项的累计值全吐给客户端）。
  *
  * 和 wifi.c 一样，acct.c 只把「硬件增量 − conntrack 已记量」的差额补进去，
@@ -42,27 +49,40 @@
 #include "common.h"
 
 #define PPE_PATH   "/sys/kernel/debug/ppe/entries"
-#define PPE_SLOTS  1024          /* 表项下标是 16 位内的小整数，取低位散列 */
-#define PPE_LINE   512
+#define PPE_LINE   1024          /* IPv6 表项一行能到 300+ 字节，留足余量 */
+#define PPE_FLOWS  4096          /* 8 万条流同时在线也够用；一条 16 字节 */
 
 int (*ppe_is_client_ip)(const char *ip);
 
-/* 表项下标 -> (流指纹, 上次 bytes)。指纹用 orig+new 两串，NAT 重绑也算新流。 */
+/* 流指纹 -> (上次 bytes)。按指纹记，不按下标。
+ *
+ * 之前按下标（idx & 1023）是错的：AN7581 这张表实际有 4096 个下标
+ * （实测最大 0xfec），低位掩码会让两条互不相干的流抢同一个槽，每次
+ * 轮询都「换人」，于是每拍都把整份 bytes 当新量记一遍。60 秒窗口里
+ * 一台机器的下行能累出 47 GB（WAN 只有 3.9 GB），客户端合计冲到
+ * WAN 的 12 倍。改按指纹之后：撞槽不存在，表项被重新散列换了下标
+ * 也能接着算增量，换流（bytes 变小或指纹不同）才整份计。
+ */
 static struct {
 	uint32_t sig;
+	uint32_t age;            /* 0 = 空槽；越大越新，溢出时淘汰最旧的 */
 	uint64_t last;
-} ent[PPE_SLOTS];
+} fl[PPE_FLOWS];
+static uint32_t fl_tick;
 
-/* 本拍按客户端 IP 汇总的增量 */
+/* 本拍按客户端 IP 汇总的增量（累加器，等 acct 来 drain） */
 static struct {
 	char     ip[46];
 	uint64_t up, down;
-} tick[OL_MAX_CLIENTS];
-static int n_tick;
+} acc[OL_MAX_CLIENTS];
+static int n_acc;
 
 static int  primed;          /* 首次扫描只建基线 */
 static int  entries_seen;    /* 上一次扫描读到的表项数（自检用） */
 static int  ready;           /* entries 文件存在过 */
+static uint64_t bumped_total;   /* 累计记录到的字节，用来判断「有没有在跑」 */
+static int      busy;           /* 粘滞标志：有字节就置位，连续几拍安静才清 */
+static int      quiet_polls;
 
 static uint32_t fnv(const char *s)
 {
@@ -101,21 +121,50 @@ static int split_tuple(const char *t, char *sip, size_t cap1,
 	return 1;
 }
 
+/* 找这个指纹的记录。*fresh = 1 表示是新流（调用方要整份计）。
+ * 线性探测 16 个槽；都不合适就淘汰这一簇里最旧的（age 最小）。 */
+static int fl_get(uint32_t sig, uint64_t **last, int *fresh)
+{
+	uint32_t h = sig & (PPE_FLOWS - 1);
+	uint32_t i, victim = h, oldest = 0xffffffffu;
+	int have_empty = 0;
+
+	for (i = 0; i < 16; i++) {
+		uint32_t k = (h + i) & (PPE_FLOWS - 1);
+		if (fl[k].age && fl[k].sig == sig) {
+			*last = &fl[k].last;
+			*fresh = 0;
+			return (int)k;
+		}
+		if (!fl[k].age && !have_empty) { victim = k; have_empty = 1; }
+		if (!have_empty && fl[k].age < oldest) { oldest = fl[k].age; victim = k; }
+	}
+	/* 新流落位 */
+	fl[victim].sig = sig;
+	fl[victim].last = 0;
+	fl[victim].age = ++fl_tick;
+	*last = &fl[victim].last;
+	*fresh = 1;
+	return (int)victim;
+}
+
 static void bump(const char *ip, int up, uint64_t delta)
 {
 	int i;
 
-	for (i = 0; i < n_tick; i++) {
-		if (strcmp(tick[i].ip, ip) == 0) {
-			if (up) tick[i].up += delta; else tick[i].down += delta;
+	for (i = 0; i < n_acc; i++) {
+		if (strcmp(acc[i].ip, ip) == 0) {
+			if (up) acc[i].up += delta; else acc[i].down += delta;
+			bumped_total += delta;
 			return;
 		}
 	}
-	if (n_tick >= OL_MAX_CLIENTS) return;
-	snprintf(tick[n_tick].ip, sizeof(tick[n_tick].ip), "%s", ip);
-	tick[n_tick].up = up ? delta : 0;
-	tick[n_tick].down = up ? 0 : delta;
-	n_tick++;
+	if (n_acc >= OL_MAX_CLIENTS) return;
+	snprintf(acc[n_acc].ip, sizeof(acc[n_acc].ip), "%s", ip);
+	acc[n_acc].up = up ? delta : 0;
+	acc[n_acc].down = up ? 0 : delta;
+	bumped_total += delta;
+	n_acc++;
 }
 
 int ppe_poll(void)
@@ -123,8 +172,8 @@ int ppe_poll(void)
 	FILE *f;
 	char line[PPE_LINE];
 	int count = 0;
+	uint64_t before = bumped_total;
 
-	n_tick = 0;
 	f = fopen(PPE_PATH, "r");
 	if (!f) {
 		/* 没开 debugfs 或内核没打统计补丁：静默降级，别刷日志 */
@@ -137,15 +186,16 @@ int ppe_poll(void)
 		char orig[96], newt[96], sip[46], dip[46], nip[46], ndip[46];
 		char *p, *sp;
 		unsigned long idx;
-		uint64_t bytes = 0;
+		uint64_t bytes = 0, *last = NULL;
 		uint32_t sig;
-		int slot, delta_fresh;
+		int fresh = 0;
 		const char *client = NULL;
 		int up = 0;
 
-		/* 1) 表项下标（十六进制，行首） */
+		/* 1) 表项下标（十六进制，行首）。只用来确认这行是表项，不参与寻址 */
 		idx = strtoul(line, &sp, 16);
 		if (sp == line) continue;
+		(void)idx;
 		count++;
 
 		/* 2) orig= / new= / bytes= */
@@ -182,41 +232,51 @@ int ppe_poll(void)
 		}
 		if (!client) continue;
 
-		/* 4) 按表项下标做增量 */
+		/* 4) 按流指纹做增量（不按下标：这张表有 4096 个下标，掩码会撞槽） */
 		sig = fnv(orig) ^ (fnv(newt) << 1);
-		slot = (int)(idx & (PPE_SLOTS - 1));
-		if (ent[slot].sig == sig && bytes >= ent[slot].last) {
-			delta_fresh = 0;
-			if (bytes > ent[slot].last) {
-				if (primed) bump(client, up, bytes - ent[slot].last);
-			}
-		} else {
-			/* 换流或回收：整份都算新量 */
-			delta_fresh = 1;
+		fl_get(sig, &last, &fresh);
+		if (fresh || bytes < *last) {
+			/* 新流 / 表项被回收后重来：整份都算新量 */
 			if (primed) bump(client, up, bytes);
+		} else if (bytes > *last) {
+			if (primed) bump(client, up, bytes - *last);
 		}
-		(void)delta_fresh;
-		ent[slot].sig = sig;
-		ent[slot].last = bytes;
+		*last = bytes;
 	}
 	fclose(f);
 	entries_seen = count;
+
+	/* 这一拍涨没涨字节，决定下一次多久再来读（见 common.h 的说明）。
+	 * 门限 1 MB/拍：低于这个量的背景噪声（心跳、推送、DNS）不值得用
+	 * 1 秒的节奏去读整张表 —— 一次读就是 200 ms 的 sys 时间。
+	 * 连续 3 拍都安静才转回慢节奏，避免「一停下来就变慢、再起步丢一段」。 */
+	if (bumped_total - before > (1u << 20)) {
+		busy = 1;
+		quiet_polls = 0;
+	} else if (busy && ++quiet_polls >= 3) {
+		busy = 0;
+		quiet_polls = 0;
+	}
+
 	primed = 1;
 	return count > 0;
 }
 
+/* 取走某个 IP 自上次 drain 以来累计的硬件增量（取一次就清零）。
+ * 累加而不是「本拍覆盖」是精度的关键：轮询比快照快得多（见 oaf_lite.c 的
+ * 分片等待），中间那几次轮的增量必须攒下来，否则只留最后一轮的，
+ * 前面几轮白读。 */
 int ppe_take(const char *ip, uint64_t *up, uint64_t *down)
 {
 	int i;
 
 	*up = *down = 0;
 	if (!ip || !*ip) return 0;
-	for (i = 0; i < n_tick; i++) {
-		if (strcmp(tick[i].ip, ip) != 0) continue;
-		*up = tick[i].up;
-		*down = tick[i].down;
-		/* 取一次就清零：一个客户端一拍只会被取一次，但保险起见不留给别人 */
-		tick[i].up = tick[i].down = 0;
+	for (i = 0; i < n_acc; i++) {
+		if (strcmp(acc[i].ip, ip) != 0) continue;
+		*up = acc[i].up;
+		*down = acc[i].down;
+		acc[i].up = acc[i].down = 0;
 		return (*up || *down);
 	}
 	return 0;
@@ -224,3 +284,9 @@ int ppe_take(const char *ip, uint64_t *up, uint64_t *down)
 
 int ppe_ready(void)      { return ready; }
 int ppe_entry_count(void) { return entries_seen; }
+
+/* 最近有没有在跑流量（粘滞标志，只读不改状态）。 */
+int ppe_busy(void)
+{
+	return busy;
+}
