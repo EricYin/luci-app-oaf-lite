@@ -137,10 +137,16 @@ define Package/luci-app-oaf-lite/install
 	#              长尾应用落到 OTHER（不报错、不影响编译）。
 	#     已经刷好机的设备想补库，不用重编：跑 tools/install-feature-lib.sh。
 	#
-	#     写法用 shell 的 if 而不是 $(if ...)：$(if c,t,e) 按逗号切参数，echo 里
-	#     只要出现一个逗号就会被切成三段；而且 if 的最后一条命令是 INSTALL_DATA，
+	#     写法用 shell 的 if，不用 make 内建的 if 函数：后者按逗号切参数，echo
+	#     里只要出现一个逗号就会被切成三段；而且最后一条命令是 INSTALL_DATA，
 	#     它失败时整段返回非零，构建会红 —— 不会静默出一个没有特征库的固件。
 	#     全程不用 shell 变量，回避 $$ 转义层数的问题。
+	#
+	#     ★ 这里的注释会被 make 求值：define 块在 BuildPackage 展开时整体
+	#       变成变量值，# 已经不是 makefile 注释而只是普通文本。所以注释里
+	#       绝不能出现 dollar 加左括号，否则会被当成 make 函数调用 ——
+	#       2026-11-30 就是这么挂的：
+	#         Makefile:97: *** insufficient number of arguments (1) to function 'if'.  Stop.
 	if [ -f ./private/feature.cfg ]; then \
 		echo "  + /etc/fwxd/feature.cfg (private 不入库)"; \
 		$(INSTALL_DIR) $(1)/etc/fwxd; \
