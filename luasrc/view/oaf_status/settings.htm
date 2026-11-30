@@ -244,6 +244,10 @@
 
 	[data-darkmode="true"] .oaf-sw-track { background: rgba(255, 255, 255, .18); }
 	[data-darkmode="true"] .oaf-sw input:checked + .oaf-sw-track { background: #16a34a; }
+	/* --text-color-high/-medium 是 Argon 亮色主题的变量，暗色下不会被重定义，
+	 * 不显式覆盖就会退回 #333/#6b7280 —— 深灰字压在深色卡片上等于看不见。 */
+	[data-darkmode="true"] .oaf-sw-title { color: #e8eaed; }
+	[data-darkmode="true"] .oaf-sw-desc  { color: #9aa3ad; }
 	[data-darkmode="true"] .oaf-sw-label.on { color: #4ade80; }
 	[data-darkmode="true"] .oaf-sw-label.off { color: #fbbf24; }
 	[data-darkmode="true"] .oaf-sw-meta { color: #9aa3ad; }
