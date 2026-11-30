@@ -4,7 +4,7 @@
  *   AF_PACKET first packets               --> L7 label per flow  (probe.c)
  *   conntrack deltas + DESTROY events     --> bytes / rates      (acct.c)
  *   HNAT/PPE writeback                    --> offloaded bytes    (acct.c)
- *   /tmp/oaf-lite/*.json                 --> LuCI read layer
+ *   /tmp/oaf-lite/ JSON files            --> LuCI read layer
  *
  * No kernel module, no ubus daemon, no firewall changes, no flash writes.
  */

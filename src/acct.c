@@ -59,15 +59,15 @@ static ipmac_t ipmac[IPMAC_SLOTS];
 static dnsrec_t dnsc[DNS_SLOTS];
 
 /* ── 60 秒窗口诊断计数 ────────────────────────────────────────────────
- * 怀疑「记多了」时最缺的就是「这三路各记了多少」。分开累计，一分钟打一行：
- *   ct  = conntrack 那一路 account() 进去的量（差分 + DESTROY 补记）
- *   hw  = wifi_take / ppe_take 给的硬件增量（两路取大之后）
- *   top = 对账阶段补进去的差额
- *   wan = WAN 口同期增量（硬上限；健康时 ct + top ≈ wan）
- * 三者都只是只读计数，不参与任何判定。 */
+ * 怀疑「记多了」时最缺的就是「这几路各记了多少」。分开累计，一分钟打一行：
+ *   ct   = conntrack 这一窗口报上来的量（差分 + DESTROY 补记）
+ *   hw   = wifi_take / ppe_take 给的硬件增量（两路取大之后）
+ *   push = 真正推给页面的量 = 窗口内 max(ct, hw) 的增量
+ *   wan  = WAN 口同期增量（硬上限；健康时 push ≈ hw ≈ wan）
+ * 都只是只读计数，不参与任何判定。判准不准看 push 和 wan 两列。 */
 static uint64_t dbg_ct_up, dbg_ct_down;
 static uint64_t dbg_hw_up, dbg_hw_down;
-static uint64_t dbg_top_up, dbg_top_down;
+static uint64_t dbg_push_up, dbg_push_down;
 static uint64_t dbg_wan_up, dbg_wan_down;
 /* 窗口内每个客户端的贡献，用来定位「hw 比 wan 还多」到底算在谁头上 */
 static uint64_t dbg_cli_pd[OL_MAX_CLIENTS];
@@ -978,15 +978,60 @@ static int ct_trust_destroy_bytes(const ct_rec_t *o, int destroy)
     return 0;
 }
 
-/* conntrack 那一路的记账入口：先累加「累计口径」再记账。
- * 对账要用累计值（见 common.h 里 ct_xxx / top_xxx 的注释），所以每一条从
- * conntrack 记进去的字节都必须在同一个入口打上标记，不能散着调 account()。 */
+/* 把页面上的量拉到 max(conntrack 累计, 硬件累计)。
+ *
+ * 关键认识：conntrack 和 PPE/per-station 记的是**同一批字节**，区别只在
+ * 到达时间 —— PPE 表项在流跑完或轮询时就有了，conntrack 的硬件计数回写
+ * 常常滞后一两拍。所以两路只能**取大**，既不能相加也不能相减：
+ *
+ *   相加（早先的 recon 补记）：滞后那一份会被记两遍。实测 60 秒窗口
+ *     ct=4022 top=271 wan=4063、hw 只有 4052，客户端合计却到 4293（+5.7%）。
+ *   相减（上一版封顶）：只要历史上有过一次多记，欠账就永久留在账上，
+ *     conntrack 那一路再也记不进去，字节全部退化成不带归因的补记 ——
+ *     实测一整拍 ct=0 top=16，100% 丢归因。
+ *
+ * 取大之后与到达顺序无关，也不需要「欠账」这种事后冲销的状态：
+ * 显示总量恒等于 max(ct, hw)，永远不会超过两路里更好的那一个。
+ *
+ * 归因由先到的那一路给：conntrack 先到就带 appid/proto；硬件先到就先记
+ * 一笔「未识别」，等 conntrack 补上来时取大值不变，不会再记字节。 */
+static void acct_sync(client_t *c, int appid, int proto, int fam, time_t ts)
+{
+    uint64_t hu, hd, wu, wd, du, dd;
+
+    if (!c) return;
+    hu = c->ppe_up   > c->sta_up   ? c->ppe_up   : c->sta_up;
+    hd = c->ppe_down > c->sta_down ? c->ppe_down : c->sta_down;
+    wu = c->ct_up > hu ? c->ct_up : hu;
+    wd = c->ct_down > hd ? c->ct_down : hd;
+    du = wu > c->sync_up   ? wu - c->sync_up   : 0;
+    dd = wd > c->sync_down ? wd - c->sync_down : 0;
+    c->sync_up   = wu;
+    c->sync_down = wd;
+    if (!du && !dd) return;
+    dbg_push_up   += du;
+    dbg_push_down += dd;
+    account(c->mac, du, dd, appid, proto, fam, ts);
+}
+
+/* conntrack 那一路的记账入口：先累加 conntrack 累计值，再让 acct_sync()
+ * 决定这一笔要不要真正推给页面（硬件已经记过的话取大之后就是空操作）。
+ * 所有从 conntrack 进来的字节都必须走这个入口，不能散着调 account()，
+ * 否则硬件那一路就不知道 conntrack 已经报过多少了。 */
 static void ct_account(const char *mac, uint64_t du, uint64_t dd,
                        int appid, int proto, int fam, time_t ts)
 {
     client_t *c = client_get(mac, 1);
-    if (c) { c->ct_up += du; c->ct_down += dd; }
-    account(mac, du, dd, appid, proto, fam, ts);
+
+    if (c) {
+        c->ct_up   += du;
+        c->ct_down += dd;
+        dbg_ct_up   += du;
+        dbg_ct_down += dd;
+        acct_sync(c, appid, proto, fam, ts);
+        return;
+    }
+    if (du || dd) account(mac, du, dd, appid, proto, fam, ts);
 }
 
 /* Normalise a conntrack row to the same key the packet probe uses, and settle
@@ -1048,7 +1093,6 @@ static void ct_settle(const ct_rec_t *o, time_t ts, int destroy,
                     other_accum(o->ipproto, rport, up + down);
             }
             if (up || down) {
-                dbg_ct_up += up; dbg_ct_down += down;
                 ct_account(mac, up, down, app, p, fam, ts);
             }
         }
@@ -1129,7 +1173,6 @@ static void ct_settle(const ct_rec_t *o, time_t ts, int destroy,
     if (du || dd) {
         if (f->proto == PROTO_OTHER)
             other_accum(o->ipproto, rport, du + dd);
-        dbg_ct_up += du; dbg_ct_down += dd;
         ct_account(mac, du, dd, f->appid, f->proto, fam, ts);
     }
     if (destroy) f->used = 2;         /* tombstone */
@@ -1229,17 +1272,12 @@ static void wan_delta(uint64_t *up, uint64_t *down)
     ptx = tx;
 }
 
-static void wifi_reconcile(time_t now)
+static void hw_collect(time_t now)
 {
-    static time_t last_log, last_cap;
-    /* 自启动累计的 WAN 增量。预算必须按累计算，不能按每拍增量算 ——
-     * 见下面补记那一段的说明。 */
-    static uint64_t wan_cum_up, wan_cum_down;
-    uint64_t need_up = 0, need_down = 0, bud_up = 0, bud_down = 0;
-    uint64_t ct_up = 0, ct_down = 0, tot_up = 0, tot_down = 0;
-    uint64_t have_up = 0, have_down = 0;      /* 全体客户端累计已记（ct + top） */
-    double sc_up = 1.0, sc_down = 1.0;
-    int i, touched = 0;
+    static time_t last_log;
+    uint64_t bud_up = 0, bud_down = 0;
+    uint64_t tot_up = 0, tot_down = 0;
+    int i;
 
     if (wifi_poll() < 0) { /* 没有无线接口也要继续跑 PPE 那一路 */ }
     /* 注意：PPE 表项**不在这里轮询**。轮询在主循环里按 1 秒/5 秒切片做
@@ -1247,19 +1285,15 @@ static void wifi_reconcile(time_t now)
      * 一次快照只看得见一个瞬间，表项在两次快照之间跑完并被回收，那段
      * 流量就永久丢了 —— 实测 25 秒窗口只能记到 64%。 */
     wan_delta(&bud_up, &bud_down);
-    wan_cum_up += bud_up;
-    wan_cum_down += bud_down;
 
-    /* 第一遍：算缺口（累计口径），顺便把硬件累计值存起来备查 */
+    /* 逐客户端：先收硬件增量（PPE / per-station），再交给 acct_sync() 决定
+     * 这一笔要不要推给页面。取大之下不需要「预算」「封顶」「去抖」——
+     * 那些都是在补救「相加」这个错误的模型。 */
     for (i = 0; i < G.n_clients; i++) {
         client_t *c = &G.clients[i];
         uint64_t su = 0, sd = 0, pu = 0, pd = 0;
-        uint64_t hw_u, hw_d, have_u, have_d;
+        uint64_t hw_u, hw_d;
 
-        c->recon_up = c->recon_down = 0;
-        /* 本拍 conntrack 已经记进去的量。必须在 wifi_take() 之前累加，
-         * 否则非 WiFi 客户端（有线 PC）漏出预算计算。 */
-        ct_up += c->tick_up;   ct_down += c->tick_down;
         if (wifi_take(c->mac, &su, &sd)) {
             c->is_wifi = 1;
             c->sta_up += su;
@@ -1272,78 +1306,24 @@ static void wifi_reconcile(time_t now)
             c->ppe_down += pd;
             if (i < OL_MAX_CLIENTS) dbg_cli_pd[i] += pd;
         }
+        /* 硬件增量落地。conntrack 已经先报过同一批字节时，这一步是空操作
+         * （acct_sync 取大），所以不必判断谁先谁后。 */
+        acct_sync(c, 0, 0, 0, now);
 
-        /* 累计口径：硬件说这条终端一共走了多少，我们一共记了多少，
-         * 差额才是这一拍该补的。逐拍做差（su - tick）在两种情况下会记重：
-         *   - conntrack 这一拍先记到、硬件那一拍还没跟上（差为负 → 补 0，
-         *     但 ct 那份已经进账了）；
-         *   - 硬件在这一拍爆发式补上（表项集中回收/切片攒了多拍）。
-         * 累计口径下恒有「总量 = max(ct 累计, 硬件累计)」，多记和漏记
-         * 都会在下一拍自动找平。 */
         hw_u = c->ppe_up > c->sta_up ? c->ppe_up : c->sta_up;
         hw_d = c->ppe_down > c->sta_down ? c->ppe_down : c->sta_down;
-        have_u = c->ct_up + c->top_up;
-        have_d = c->ct_down + c->top_down;
-        have_up += have_u;
-        have_down += have_d;
-
-        if (hw_u > have_u) { c->recon_up   = hw_u - have_u; need_up   += c->recon_up; }
-        if (hw_d > have_d) { c->recon_down = hw_d - have_d; need_down += c->recon_down; }
-
         su = hw_u >= c->hw_seen_up   ? hw_u - c->hw_seen_up   : 0;
         sd = hw_d >= c->hw_seen_down ? hw_d - c->hw_seen_down : 0;
         c->hw_seen_up = hw_u;  c->hw_seen_down = hw_d;
         tot_up += su;          tot_down += sd;
-        if (c->recon_up || c->recon_down) touched++;
     }
     dbg_hw_up += tot_up;    dbg_hw_down += tot_down;
     dbg_wan_up += bud_up;   dbg_wan_down += bud_down;
-    /* 没有缺口也要继续走到下面的日志：dbg_* 是「距上次打印」的累计值，
-     * 早退时不打印、也不清零，窗口就会越拖越长，而打出来还写着 win60 ——
-     * 这种数字没法用来判断准不准。健康状态下（hw ≈ ct）恰恰是天天早退，
-     * 所以这一条必须修。（实测日志里 60 秒的行时有时无就是这个原因。） */
-    if (need_up || need_down) {
-        /* 预算：客户端合计累计记账量不许超过 WAN 累计增量。
-         *
-         * 这里曾经按**每拍增量**算：av = bud_down - ct_down。那是错的，而且
-         * 错得很隐蔽 —— 满速下载时 conntrack 和 WAN 每拍的涨幅几乎相等
-         * （conntrack 记的就是同一条链路上的字节），av 恒在 0 附近，缩放
-         * 系数被算成 0，补记量乘 0 = 0。于是这条对账路径在「一切正常」时
-         * 是死代码：实测 60 秒窗口 hw=961 ct=904 wan=966，硬件比 conntrack
-         * 多 57 MB，却 top=0 一分没补，最终只记到 WAN 的 95.8%。
-         *
-         * 按累计口径就没有这个问题：缺口是「累计 WAN - 累计已记」，只要
-         * 历史上任何一拍有过余量，它就留在池子里给后面的缺口用。这个上限
-         * 也依然是硬上限 —— 客户端合计永远 ≤ WAN 合计，不会像早先那样冲
-         * 到 WAN 的两倍（两台手机各跑一次测速合计 2063 MB / WAN 1153 MB）。 */
-        {
-            uint64_t av_up   = wan_cum_up   > have_up   ? wan_cum_up   - have_up   : 0;
-            uint64_t av_down = wan_cum_down > have_down ? wan_cum_down - have_down : 0;
-            if (need_down > av_down) sc_down = need_down ? (double)av_down / (double)need_down : 0.0;
-            if (need_up   > av_up)   sc_up   = need_up   ? (double)av_up   / (double)need_up   : 0.0;
-        }
 
-        /* 第二遍：按比例补记 */
-        for (i = 0; i < G.n_clients; i++) {
-            client_t *c = &G.clients[i];
-            uint64_t du, dd;
-
-            if (!c->recon_up && !c->recon_down) continue;
-            du = (uint64_t)((double)c->recon_up   * sc_up);
-            dd = (uint64_t)((double)c->recon_down * sc_down);
-            c->recon_up = c->recon_down = 0;
-            if (!du && !dd) continue;
-            dbg_top_up += du; dbg_top_down += dd;
-            /* 补入量也要进累计口径，否则下一拍会按同样的差额再补一次 */
-            c->top_up += du; c->top_down += dd;
-            account(c->mac, du, dd, 0, 0, 0, now);
-        }
-    }
-
-    /* 60 秒窗口一行，把三路来源摊开。判断是否记多了看这一行就够：
-     *   健康：hw ≈ wan，ct + top ≤ wan
-     *   多记：ct + top 明显大于 wan（说明 conntrack 那一份有重复）
-     *   少记：hw < wan（说明 PPE/WED 都没跟上，或有流没人认领）
+    /* 60 秒窗口一行，把来源摊开。判断准不准只看 push 和 wan 两列：
+     *   健康：push ≈ hw ≈ wan
+     *   多记：push 明显大于 wan（说明同一批字节进了两遍）
+     *   少记：hw < wan（PPE/WED 没跟上，或有流没人认领）
      *
      * 注意这几列是**链路层字节**（conntrack 记的是 IP 头+载荷），所以拿它
      * 和 curl / 测速网站报的「正文下载量」比会高出 3~4% —— 那是每包的
@@ -1353,20 +1333,20 @@ static void wifi_reconcile(time_t now)
     if (now - last_log >= 60) {
         unsigned span = last_log ? (unsigned)(now - last_log) : 0;
         last_log = now;
-        ol_log("acct: win%us hw=%llu ct=%llu top=%llu wan=%llu MB down "
-               "| hw=%llu ct=%llu top=%llu wan=%llu MB up",
+        ol_log("acct: win%us hw=%llu ct=%llu push=%llu wan=%llu MB down "
+               "| hw=%llu ct=%llu push=%llu wan=%llu MB up",
                span,
-               (unsigned long long)(dbg_hw_down  >> 20),
-               (unsigned long long)(dbg_ct_down  >> 20),
-               (unsigned long long)(dbg_top_down >> 20),
-               (unsigned long long)(dbg_wan_down >> 20),
-               (unsigned long long)(dbg_hw_up    >> 20),
-               (unsigned long long)(dbg_ct_up    >> 20),
-               (unsigned long long)(dbg_top_up   >> 20),
-               (unsigned long long)(dbg_wan_up   >> 20));
+               (unsigned long long)(dbg_hw_down   >> 20),
+               (unsigned long long)(dbg_ct_down   >> 20),
+               (unsigned long long)(dbg_push_down >> 20),
+               (unsigned long long)(dbg_wan_down  >> 20),
+               (unsigned long long)(dbg_hw_up     >> 20),
+               (unsigned long long)(dbg_ct_up     >> 20),
+               (unsigned long long)(dbg_push_up   >> 20),
+               (unsigned long long)(dbg_wan_up    >> 20));
         dbg_hw_up = dbg_hw_down = dbg_ct_up = dbg_ct_down = 0;
-        dbg_top_up = dbg_top_down = dbg_wan_up = dbg_wan_down = 0;
-        /* 窗口内贡献最大的三个客户端：hw 比 wan 多的时候，答案在这里 */
+        dbg_push_up = dbg_push_down = dbg_wan_up = dbg_wan_down = 0;
+        /* 窗口内贡献最大的三个客户端：push 比 wan 多的时候，答案在这里 */
         {
             int k, m;
             for (k = 0; k < 3; k++) {
@@ -1376,24 +1356,27 @@ static void wifi_reconcile(time_t now)
                     if (dbg_cli_pd[m] > bestb) { bestb = dbg_cli_pd[m]; best = m; }
                 }
                 if (best < 0 || bestb < (1u << 20)) break;
-                ol_log("acct:   top%d %s ppe_down=%llu MB", k + 1,
+                /* 把这条终端的账摊开：
+                 *   ppe = 硬件累计，ct = conntrack 累计，shown = 推给页面的量
+                 *   （应当等于 max(ppe, ct)），day = 页面上的今日总量。
+                 * lag = ppe - ct，正数就是 conntrack 落后多少（也就是这一路
+                 * 有多少字节只能先记成「未识别」）。shown 不等于 max 就说明
+                 * acct_sync() 那条路有别的入口在绕过去。 */
+                ol_log("acct:   top%d %s ppe=%llu ct=%llu shown=%llu day=%llu "
+                       "lag=%lld MB",
+                       k + 1,
                        G.clients[best].ip[0] ? G.clients[best].ip : G.clients[best].mac,
-                       (unsigned long long)(bestb >> 20));
+                       (unsigned long long)(G.clients[best].ppe_down >> 20),
+                       (unsigned long long)(G.clients[best].ct_down >> 20),
+                       (unsigned long long)(G.clients[best].sync_down >> 20),
+                       (unsigned long long)((G.clients[best].down +
+                                            G.clients[best].down6) >> 20),
+                       (long long)((int64_t)(G.clients[best].ppe_down -
+                                             G.clients[best].ct_down) / 1048576));
                 dbg_cli_pd[best] = 0;
             }
             memset(dbg_cli_pd, 0, sizeof(dbg_cli_pd));
         }
-    }
-    if ((sc_up < 0.999 || sc_down < 0.999) && now - last_cap >= 60) {
-        last_cap = now;
-        /* 被预算压过的拍单独打一行：hw 是硬件给的总量，ct 是 conntrack
-         * 已记的，wan 是预算上限。出现这行说明三路对不上，值得翻一下。 */
-        ol_log("wifi: %d station(s) capped down=%.0f%% up=%.0f%% "
-               "(hw %llu/%llu ct %llu/%llu wan %llu/%llu MB down/up)",
-               touched, sc_down * 100.0, sc_up * 100.0,
-               (unsigned long long)(tot_down >> 20), (unsigned long long)(tot_up >> 20),
-               (unsigned long long)(ct_down >> 20),  (unsigned long long)(ct_up >> 20),
-               (unsigned long long)(bud_down >> 20), (unsigned long long)(bud_up >> 20));
     }
 }
 
@@ -1406,15 +1389,15 @@ void acct_snapshot(time_t now)
     for (i = 0; i < G.n_clients; i++) {
         G.clients[i].flows = 0;
         G.clients[i].flows6 = 0;
-        /* 本拍 conntrack 给这个客户端记了多少，wifi_reconcile() 要拿它和
-         * 硬件增量对比；不清零就会把上一拍的量重复减掉。 */
+        /* 本拍 conntrack 给这个客户端记了多少，只给窗口日志用；
+         * 不清零的话下一拍的日志会把这一拍的量也算进去。 */
         G.clients[i].tick_up = 0;
         G.clients[i].tick_down = 0;
     }
     f = fopen("/proc/net/nf_conntrack", "r");
     if (!f) {
         ol_log("acct: /proc/net/nf_conntrack unavailable");
-        wifi_reconcile(now);           /* 没有 conntrack 也要让硬件计数落地 */
+        hw_collect(now);           /* 没有 conntrack 也要让硬件计数落地（acct_sync 走取大） */
         return;
     }
     while (fgets(line, sizeof(line), f)) {
@@ -1438,9 +1421,10 @@ void acct_snapshot(time_t now)
         ct_settle(&o, now, 0, m, m_is_s1);
     }
     fclose(f);
-    /* conntrack 这一拍的行全部settle完之后再对账：顺序反了的话，
-     * 补记的那部分会被后面的 tick_up 再算一遍差额，等于补两次。 */
-    wifi_reconcile(now);
+    /* conntrack 这一拍的行全部 settle 完之后再收硬件增量：反过来的话，
+     * 硬件先记的那部分会让后面的 conntrack 行看着像「已经记过了」，
+     * 归因（appid/proto）就丢了。取大不会记重，但顺序会影响归因质量。 */
+    hw_collect(now);
     if (!G.flows) return;
     for (i = 0; i < OL_MAX_FLOWS; i++) {
         flow_t *fl = &G.flows[i];

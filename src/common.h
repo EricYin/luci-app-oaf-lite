@@ -138,19 +138,20 @@ typedef struct {
     int      online;
     uint64_t round_bytes;           /* for the active-seconds gate */
     uint64_t round_appbytes[OL_MAX_APPS];
-    /* ---- per-station 对账（wifi.c）-----------------------------------
+    /* ---- 硬件 / conntrack 合并（acct.c: acct_sync）---------------------
      * tick_*：本拍 conntrack 已经给这个客户端记了多少，account() 里累加，
-     *         acct_snapshot() 开头清零。
-     * recon_*：本拍需要补记的差额，在 wifi_reconcile() 第一遍算出来存这里，
-     *          第二遍按 WAN 预算比例应用。
-     * ct_xxx / top_xxx：**自启动以来的累计值**，对账要的是累计口径而不是逐拍差分
-     *         —— 逐拍做差时，conntrack 先记到、硬件后到（或反过来），同一份
-     *         字节就会被记两遍；累计口径恒有「总量 = max(ct, hw)」。
-     * hw_*：硬件累计（sta_* 无线 per-station，ppe_* 有线每流），两路取大。 */
+     *         acct_snapshot() 开头清零。只用于窗口日志。
+     * ct_*：conntrack **自启动以来报上来的累计量**（不清零）。
+     * sta_*：无线 per-station 硬件累计；ppe_*：有线每流硬件累计。
+     * sync_*：已经推给页面的累计量，恒等于 max(ct, ppe, sta)。
+     *
+     * 为什么是「取大」：这三路记的是**同一批字节**，区别只在到达时间。
+     * 相加会让滞后那一份记两遍（实测 +5.3%）；按硬件封顶又会把欠账永久
+     * 留在账上，让 conntrack 那一路再也记不进去（实测一整拍 ct=0，归因
+     * 全丢）。取大与到达顺序无关，也不需要事后冲销。 */
     uint64_t tick_up, tick_down;
-    uint64_t recon_up, recon_down;
-    uint64_t ct_up, ct_down;      /* conntrack 累计记账量 */
-    uint64_t top_up, top_down;    /* 对账补入量累计 */
+    uint64_t ct_up, ct_down;      /* conntrack 累计报上来的量 */
+    uint64_t sync_up, sync_down;  /* 已推给页面的 max(ct, hw) 累计 */
     uint64_t sta_up, sta_down;
     /* PPE 每流硬件的累计值（有线终端走这里，见 ppe.c） */
     uint64_t ppe_up, ppe_down;
