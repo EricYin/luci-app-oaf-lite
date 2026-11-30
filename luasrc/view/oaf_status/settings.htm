@@ -1,0 +1,549 @@
+<link rel="stylesheet" href="<%=resource%>/oaf_status/css/common.css?v=7.0">
+
+<script type="text/javascript">
+// 主题明暗同用户列表页：Argon 把状态放在 <html data-argon-mode>，
+// 这一套样式按 [data-darkmode="true"] 写，镜像过来暗色规则才对得上。
+(function () {
+	var root = document.documentElement;
+	function sync() {
+		var m = root.getAttribute('data-argon-mode');
+		var dark;
+		if (m === 'dark' || m === 'light') {
+			dark = (m === 'dark');
+		} else {
+			try { dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches); }
+			catch (e) { dark = false; }
+		}
+		var v = dark ? 'true' : 'false';
+		root.setAttribute('data-darkmode', v);
+		if (document.body) document.body.setAttribute('data-darkmode', v);
+	}
+	sync();
+	document.addEventListener('DOMContentLoaded', sync);
+	try {
+		new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-argon-mode'] });
+	} catch (e) {}
+})();
+</script>
+
+<style>
+	.oaf-settings { margin-top: 0 !important; }
+
+	.oaf-settings .cbi-section {
+		border: 1px solid var(--border-color-medium, #d1d5db);
+		border-radius: 10px;
+		background: var(--background-color-high, #fff);
+		padding: 14px 16px 16px;
+	}
+
+	/* 顶部：左边文件标签，右边动作按钮 */
+	.oaf-set-bar {
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		border-bottom: 1px solid var(--border-color-medium, #d1d5db);
+		margin-bottom: 12px;
+	}
+
+	.oaf-set-tabs { display: flex; align-items: flex-end; gap: 6px; flex-wrap: wrap; }
+
+	.oaf-set-tab {
+		appearance: none;
+		cursor: pointer;
+		font: inherit;
+		/* 主题给 button 上了 display:flex，会把「圆点 / 标题 / 文件名」拆成三个
+		   横排 flex 项，圆点还被压成 1px。这里显式拉回块级，恢复正常的行内流。 */
+		display: block;
+		/* button 默认 text-align:center，会让「圆点+标题」居中、下面 block 的文件名左对齐，两行错开 */
+		text-align: left;
+		font-size: 13px;
+		line-height: 1.2;
+		padding: 8px 14px 7px;
+		border: 1px solid var(--border-color-medium, #d1d5db);
+		border-bottom: none;
+		border-radius: 6px 6px 0 0;
+		background: var(--background-color-low, #f5f5f5);
+		color: var(--text-color-medium, #6b7280);
+		margin-bottom: -1px;
+		transition: background-color .2s ease, color .2s ease;
+	}
+	.oaf-set-tab:hover { background: var(--background-color-medium, #eee); }
+	.oaf-set-tab.active {
+		font-weight: 600;
+		color: var(--text-color-high, #333);
+		background: var(--background-color-high, #fff);
+		border-bottom: 1px solid var(--background-color-high, #fff);
+	}
+	.oaf-set-tab .oaf-set-tab-sub {
+		display: block;
+		font-weight: 400;
+		font-size: 11px;
+		opacity: .62;
+		margin-top: 2px;
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	}
+	.oaf-set-tab .oaf-set-dot {
+		display: inline-block;
+		width: 6px; height: 6px;
+		border-radius: 50%;
+		margin-right: 5px;
+		vertical-align: 1px;
+		background: #16a34a;
+	}
+	.oaf-set-tab.missing .oaf-set-dot { background: #cbd5e1; }
+
+	.oaf-set-acts { display: flex; gap: 8px; padding-bottom: 8px; }
+
+	.oaf-set-btn {
+		appearance: none;
+		cursor: pointer;
+		font: inherit;
+		font-size: 13px;
+		padding: 7px 14px;
+		border-radius: 6px;
+		border: 1px solid var(--border-color-medium, #d1d5db);
+		background: var(--background-color-high, #fff);
+		color: var(--text-color-high, #333);
+		white-space: nowrap;
+		transition: all .2s ease;
+	}
+	.oaf-set-btn:hover { border-color: var(--border-color-high, #9ca3af); }
+	.oaf-set-btn.primary {
+		background: #2563eb;
+		border-color: #2563eb;
+		color: #fff;
+	}
+	.oaf-set-btn.primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+	.oaf-set-btn[disabled] { opacity: .55; cursor: default; }
+
+	/* 文件信息条 */
+	.oaf-set-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 14px;
+		font-size: 12px;
+		line-height: 1.7;
+		color: var(--text-color-medium, #6b7280);
+		margin-bottom: 8px;
+	}
+	.oaf-set-meta b { color: var(--text-color-high, #333); font-weight: 600; }
+	.oaf-set-meta code {
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+		font-size: 11.5px;
+		opacity: .8;
+	}
+
+	/* 编辑器 */
+	.oaf-set-editor {
+		display: block;
+		width: 100%;
+		box-sizing: border-box;
+		min-height: 420px;
+		height: 54vh;
+		resize: vertical;
+		padding: 10px 12px;
+		border: 1px solid var(--border-color-medium, #d1d5db);
+		border-radius: 8px;
+		background: var(--background-color-high, #fff);
+		color: var(--text-color-high, #333);
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace;
+		font-size: 12.5px;
+		line-height: 1.55;
+		tab-size: 4;
+		white-space: pre;
+		overflow: auto;
+	}
+	.oaf-set-editor:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, .16); }
+
+	/* 提示 / 结果 */
+	.oaf-set-hint {
+		font-size: 12px;
+		line-height: 1.75;
+		color: var(--text-color-medium, #6b7280);
+		margin-top: 10px;
+	}
+	.oaf-set-hint code {
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+		font-size: 11.5px;
+		padding: 1px 4px;
+		border-radius: 4px;
+		background: var(--background-color-low, #f3f4f6);
+	}
+
+	.oaf-set-msg {
+		display: none;
+		margin-top: 10px;
+		padding: 9px 12px;
+		border-radius: 8px;
+		font-size: 12.5px;
+		line-height: 1.7;
+		border: 1px solid transparent;
+	}
+	.oaf-set-msg.show { display: block; }
+	.oaf-set-msg.ok   { color: #15803d; background: rgba(22, 163, 74, .09);  border-color: rgba(22, 163, 74, .35); }
+	.oaf-set-msg.err  { color: #b91c1c; background: rgba(220, 38, 38, .09);  border-color: rgba(220, 38, 38, .35); }
+	.oaf-set-msg.warn { color: #b45309; background: rgba(217, 119, 6, .10);  border-color: rgba(217, 119, 6, .38); }
+
+	[data-darkmode="true"] .oaf-settings .cbi-section {
+		border-color: rgba(255, 255, 255, .14);
+		background: rgba(255, 255, 255, .035);
+	}
+	[data-darkmode="true"] .oaf-set-tab {
+		background: rgba(255, 255, 255, .04);
+		color: #9aa3ad;
+	}
+	[data-darkmode="true"] .oaf-set-tab.active {
+		background: rgba(255, 255, 255, .09);
+		border-bottom-color: rgba(255, 255, 255, .09);
+		color: #e8eaed;
+	}
+	[data-darkmode="true"] .oaf-set-btn {
+		background: rgba(255, 255, 255, .05);
+		border-color: rgba(255, 255, 255, .16);
+		color: #e8eaed;
+	}
+	[data-darkmode="true"] .oaf-set-btn.primary {
+		background: #2563eb;
+		border-color: #2563eb;
+		color: #fff;
+	}
+	[data-darkmode="true"] .oaf-set-editor {
+		background: rgba(0, 0, 0, .28);
+		border-color: rgba(255, 255, 255, .16);
+		color: #e8eaed;
+	}
+	[data-darkmode="true"] .oaf-set-meta,
+	[data-darkmode="true"] .oaf-set-hint { color: #9aa3ad; }
+	[data-darkmode="true"] .oaf-set-meta b { color: #e8eaed; }
+	[data-darkmode="true"] .oaf-set-hint code { background: rgba(255, 255, 255, .08); }
+
+	@media (max-width: 768px) {
+		.oaf-settings .cbi-section { padding: 10px 10px 12px; }
+		/* 标签占满一行、按钮另起一行占满，两个按钮各分一半，不换行不换高 */
+		.oaf-set-bar { align-items: stretch; gap: 8px; }
+		/* nowrap：两个标签必须并排；stretch：按高的那个拉齐，不然文件名长的那边会矮一截 */
+		.oaf-set-tabs { width: 100%; align-items: stretch; flex-wrap: nowrap; }
+		.oaf-set-tab { flex: 1 1 0; min-width: 0; }
+		/* 窄屏放不下就省略号，别让文件名把标签撑成两行 */
+		.oaf-set-tab .oaf-set-tab-sub { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+		.oaf-set-acts { width: 100%; padding-bottom: 0; }
+		.oaf-set-btn { flex: 1 1 0; text-align: center; }
+		.oaf-set-editor { min-height: 320px; height: 46vh; font-size: 12px; }
+	}
+</style>
+
+<div class="user-status-content oaf-settings">
+	<div class="cbi-section">
+
+		<div class="oaf-set-bar">
+			<div class="oaf-set-tabs" id="oaf_set_tabs"></div>
+			<div class="oaf-set-acts">
+				<button type="button" class="oaf-set-btn" id="oaf_set_reload">重新载入</button>
+				<button type="button" class="oaf-set-btn primary" id="oaf_set_save">保存并生效</button>
+			</div>
+		</div>
+
+		<div class="oaf-set-meta" id="oaf_set_meta"></div>
+
+		<textarea id="oaf_set_text" class="oaf-set-editor" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+
+		<div class="oaf-set-hint" id="oaf_set_hint"></div>
+		<div class="oaf-set-msg" id="oaf_set_msg"></div>
+
+	</div>
+</div>
+
+<script type="text/javascript">//<![CDATA[
+(function () {
+	var API_READ  = "<%=url('admin/status/oaf_users/api/feature_read')%>";
+	var API_WRITE = "<%=url('admin/status/oaf_users/api/feature_write')%>";
+
+	var files    = [];      // 服务端返回的两份库（含全文）
+	var cur      = null;    // 当前文件名
+	var dirty    = {};      // 改过还没保存的文件名 -> 编辑器里的全文
+	var saving   = false;
+
+	var $tabs   = document.getElementById('oaf_set_tabs');
+	var $meta   = document.getElementById('oaf_set_meta');
+	var $text   = document.getElementById('oaf_set_text');
+	var $hint   = document.getElementById('oaf_set_hint');
+	var $msg    = document.getElementById('oaf_set_msg');
+	var $save   = document.getElementById('oaf_set_save');
+	var $reload = document.getElementById('oaf_set_reload');
+
+	// ---------------------------------------------------------------- 工具
+	function esc(s) {
+		return String(s === undefined || s === null ? '' : s)
+			.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+	}
+
+	function fmtBytes(n) {
+		n = Number(n) || 0;
+		if (n < 1024) return n + ' B';
+		if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+		return (n / 1024 / 1024).toFixed(2) + ' MB';
+	}
+
+	function fmtTime(t) {
+		t = Number(t) || 0;
+		if (!t) return '—';
+		var d = new Date(t * 1000);
+		function p(x) { return (x < 10 ? '0' : '') + x; }
+		return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+			+ ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+	}
+
+	function showMsg(kind, html) {
+		$msg.className = 'oaf-set-msg show ' + kind;
+		$msg.innerHTML = html;
+	}
+
+	function hideMsg() { $msg.className = 'oaf-set-msg'; }
+
+	// 编辑器里的实时统计：不请求服务端，按同一套规则自己数一遍，
+	// 这样每敲一个字都能看到「几行 / 几条规则 / 几行会被忽略」。
+	function scan(text) {
+		var lines = text === '' ? 0 : text.split('\n').length;
+		if (text !== '' && text.charAt(text.length - 1) === '\n') lines--;
+		var rules = 0, ignored = [];
+		var arr = text.split('\n');
+		for (var i = 0; i < arr.length; i++) {
+			var t = arr[i].replace(/^\s+/, '').replace(/\s+$/, '');
+			if (!t || t.charAt(0) === '#') continue;
+			var m = t.match(/^(\d+)~/);
+			if (m && Number(m[1]) > 0 && t.indexOf(':[') >= 0) {
+				rules++;
+			} else if (ignored.length < 40) {
+				ignored.push(i + 1);
+			}
+		}
+		return { lines: lines, rules: rules, ignored: ignored };
+	}
+
+	function find(name) {
+		for (var i = 0; i < files.length; i++) if (files[i].name === name) return files[i];
+		return null;
+	}
+
+	// ---------------------------------------------------------------- 请求
+	function request(method, url, params, cb) {
+		var x = new XMLHttpRequest();
+		x.open(method, url, true);
+		x.setRequestHeader('Accept', 'application/json');
+		var body = null;
+		if (method === 'POST') {
+			var kv = [];
+			for (var k in params) if (params.hasOwnProperty(k)) {
+				kv.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
+			}
+			body = kv.join('&');
+			x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+		}
+		x.onreadystatechange = function () {
+			if (x.readyState !== 4) return;
+			var d = null;
+			try { d = JSON.parse(x.responseText); } catch (e) { d = null; }
+			cb(d, x.status);
+		};
+		x.send(body);
+	}
+
+	// ---------------------------------------------------------------- 渲染
+	function renderTabs() {
+		var html = '';
+		for (var i = 0; i < files.length; i++) {
+			var f = files[i];
+			html += '<button type="button" class="oaf-set-tab' + (f.name === cur ? ' active' : '')
+				+ (Number(f.exists) ? '' : ' missing') + '" data-name="' + esc(f.name) + '">'
+				+ '<span class="oaf-set-dot"></span>' + esc(f.title)
+				+ '<span class="oaf-set-tab-sub">' + esc(f.name) + (dirty[f.name] !== undefined ? ' *' : '') + '</span>'
+				+ '</button>';
+		}
+		$tabs.innerHTML = html;
+	}
+
+	function renderMeta() {
+		var f = find(cur);
+		if (!f) { $meta.innerHTML = ''; return; }
+		var s = scan($text.value);
+		var bits = [];
+		bits.push('<span>路径 <code>' + esc(f.path) + '</code></span>');
+		if (Number(f.exists)) {
+			bits.push('<span><b>' + fmtBytes(f.size) + '</b></span>');
+		} else {
+			bits.push('<span style="color:#b45309">文件不存在，保存后新建</span>');
+		}
+		bits.push('<span><b>' + s.lines + '</b> 行</span>');
+		bits.push('<span><b>' + s.rules + '</b> 条应用规则</span>');
+		if (Number(f.exists)) bits.push('<span>修改于 ' + fmtTime(f.mtime) + '</span>');
+		if (Number(f.bak_mtime)) bits.push('<span>上次备份 ' + fmtTime(f.bak_mtime) + '</span>');
+		$meta.innerHTML = bits.join('');
+
+		var h = [];
+		h.push('一行一条：<code>1001~应用名:[tcp;;;example.com;;,udp;;;example.com;;]</code>');
+		h.push('域名按点边界做后缀匹配，写 <code>github.com</code> 等于覆盖 <code>*.github.com</code>；'
+			+ '同一个 id 重复出现只追加域名，不会覆盖已有应用名。');
+		if (cur === 'feature.local.cfg') {
+			h.push('<code>#class 分类 编号 中文名</code> 开一个分类段，下面的行都归这个分类。');
+		} else {
+			h.push('这个文件存在时，加密的 <code>feature.bin</code> 完全不参与加载，改它即可。');
+		}
+		h.push('保存后采样器会重启，新规则立刻生效（重启约 5 秒，采样器要等 conntrack 收尾）。');
+		if (s.ignored.length) {
+			h.push('<span style="color:#b45309">第 ' + s.ignored.slice(0, 12).join('、')
+				+ (s.ignored.length > 12 ? ' …' : '') + ' 行不符合格式，会被直接跳过。</span>');
+		}
+		$hint.innerHTML = h.join('<br>');
+	}
+
+	function selectFile(name, keepMsg) {
+		if (!find(name)) return;
+		if (cur && cur !== name && dirty[cur] !== undefined) {
+			if (!confirm('「' + cur + '」有改动还没保存，切换后会丢失。继续？')) return;
+			delete dirty[cur];
+		}
+		cur = name;
+		var f = find(name);
+		$text.value = (dirty[name] !== undefined) ? dirty[name] : (f.text || '');
+		$text.scrollTop = 0;
+		renderTabs();
+		renderMeta();
+		if (!keepMsg) hideMsg();
+	}
+
+	// ---------------------------------------------------------------- 动作
+	function load(after) {
+		$save.disabled = true;
+		request('GET', API_READ, null, function (d, status) {
+			$save.disabled = false;
+			if (!d || !d.ok) {
+				showMsg('err', '读取失败' + (d && d.error ? '：' + esc(d.error) : '（HTTP ' + status + '）'));
+				return;
+			}
+			files = d.files || [];
+			dirty = {};
+			var first = cur && find(cur) ? cur : (files.length ? files[0].name : null);
+			cur = null;
+			if (first) selectFile(first);
+			if (after) after();
+		});
+	}
+
+	function doSave() {
+		if (saving || !cur) return;
+		var text = $text.value;
+		var s = scan(text);
+		if (s.rules === 0) {
+			showMsg('err', '一条有效规则都没有，保存会被服务端拒绝。');
+			return;
+		}
+
+		saving = true;
+		$save.disabled = true;
+		$reload.disabled = true;
+		$save.textContent = '保存中…';
+
+		// 服务重启就要 5 秒左右，按钮一直写「保存中…」会像卡死，这里把秒数跑出来
+		var t0 = Date.now();
+		showMsg('warn', '正在保存并重启服务… 0s');
+		var tick = setInterval(function () {
+			$msg.innerHTML = '正在保存并重启服务… ' + Math.round((Date.now() - t0) / 1000) + 's';
+		}, 500);
+
+		request('POST', API_WRITE, { name: cur, text: text }, function (d, status) {
+			clearInterval(tick);
+			saving = false;
+			$save.disabled = false;
+			$reload.disabled = false;
+			$save.textContent = '保存并生效';
+
+			if (!d) {
+				showMsg('err', '保存失败：没有响应（HTTP ' + status + '）');
+				return;
+			}
+			if (!d.ok) {
+				var em = esc(d.error || '保存失败');
+				// 落盘后又被自动回滚：磁盘上已经是旧内容，编辑器要跟着回到旧内容
+				if (d.saved) load(function () { showMsg('err', em); });
+				else showMsg('err', em);
+				return;
+			}
+
+			// 保存成功：把服务端最新的元信息并回本地，正文保持编辑器里的内容
+			var idx = -1;
+			for (var i = 0; i < files.length; i++) if (files[i].name === d.name) idx = i;
+			if (idx >= 0) {
+				var keep = $text.value;
+				d.text = keep;
+				files[idx] = d;
+			}
+			delete dirty[d.name];
+			renderTabs();
+			renderMeta();
+
+			var parts = ['已保存，服务已重启'];
+			if (d.apps) {
+				parts.push('采样器加载了 <b>' + Number(d.apps) + '</b> 个应用名');
+			}
+			if (d.warn) {
+				showMsg('warn', esc(d.warn));
+			} else {
+				showMsg('ok', parts.join('，') + '。');
+			}
+		});
+	}
+
+	// ---------------------------------------------------------------- 绑定
+	$tabs.addEventListener('click', function (e) {
+		var el = e.target;
+		while (el && el !== $tabs && !el.getAttribute('data-name')) el = el.parentNode;
+		if (!el || el === $tabs) return;
+		selectFile(el.getAttribute('data-name'));
+	});
+
+	$text.addEventListener('input', function () {
+		if (!cur) return;
+		dirty[cur] = $text.value;
+		renderTabs();
+		renderMeta();
+	});
+
+	$text.addEventListener('keydown', function (e) {
+		// Ctrl/Cmd+S 直接保存；Tab 插入四个空格（这格式没有缩进层级，但偶尔要对齐）
+		if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+			e.preventDefault();
+			doSave();
+			return;
+		}
+		if (e.key === 'Tab') {
+			e.preventDefault();
+			var st = $text.selectionStart, en = $text.selectionEnd;
+			$text.value = $text.value.slice(0, st) + '    ' + $text.value.slice(en);
+			$text.selectionStart = $text.selectionEnd = st + 4;
+			$text.dispatchEvent(new Event('input'));
+		}
+	});
+
+	$save.addEventListener('click', doSave);
+
+	$reload.addEventListener('click', function () {
+		if (!cur) return;
+		if (dirty[cur] !== undefined && !confirm('「' + cur + '」有改动还没保存，重新载入会丢弃。继续？')) return;
+		load(function () { showMsg('ok', '已从设备重新读取。'); });
+	});
+
+	load();
+
+	// 一条没保存就关页面时拦一下
+	window.addEventListener('beforeunload', function (e) {
+		for (var k in dirty) if (dirty.hasOwnProperty(k)) {
+			e.preventDefault();
+			e.returnValue = '';
+			return '';
+		}
+	});
+})();
+//]]></script>

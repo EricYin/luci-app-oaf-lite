@@ -4,7 +4,9 @@ module("luci.controller.oaf_status_users", package.seeall)
 
 local utl   = require "luci.util"
 local fs    = require "nixio.fs"
+local nixio = require "nixio"
 local jsonc = require "luci.jsonc"
+local sys   = require "luci.sys"
 
 -- 固件特征库的 id->名称索引（559 条）。加载失败不影响页面，只是没有兜底名。
 local ok_builtin, builtin_app_names = pcall(require, "luci.oaf_app_names")
@@ -32,6 +34,11 @@ function index()
 	entry({"admin", "status", "oaf_users", "detail"},
 		cbi("oaf_status/user_detail", { hideapplybtn = true, hidesavebtn = true, hideresetbtn = true }), nil).leaf = true
 
+	-- 设置页：从用户列表右上角的齿轮进去。title 给 nil，不在左侧菜单里多挂一项，
+	-- 面包屑靠下面这个 settings_model 里的 h2 自己写。
+	entry({"admin", "status", "oaf_users", "settings"},
+		cbi("oaf_status/settings", { hideapplybtn = true, hidesavebtn = true, hideresetbtn = true }), nil).leaf = true
+
 	entry({"admin", "status", "oaf_users", "api", "get_all_users"},        call("api_get_all_users"),        nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "live_rates"},           call("api_live_rates"),           nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "get_system_base_info"},  call("api_get_system_base_info"),  nil).leaf = true
@@ -45,6 +52,8 @@ function index()
 	entry({"admin", "status", "oaf_users", "api", "history_traffic"},       call("api_history_traffic"),       nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "proto_traffic"},         call("api_proto_traffic"),         nil).leaf = true
 	entry({"admin", "status", "oaf_users", "api", "sampler_info"},          call("api_sampler_info"),          nil).leaf = true
+	entry({"admin", "status", "oaf_users", "api", "feature_read"},          call("api_feature_read"),          nil).leaf = true
+	entry({"admin", "status", "oaf_users", "api", "feature_write"},         call("api_feature_write"),         nil).leaf = true
 end
 
 -- ---------------------------------------------------------------- 基础工具
@@ -1351,3 +1360,236 @@ function api_sampler_info()
 	if not ok or type(d) ~= "table" then json_out({}); return end
 	json_out(d)
 end
+
+-- ---------------------------------------------------------------- 设置：特征库
+-- 设置页只开放这两个文件。文件名 -> 绝对路径写成固定表，从不拿用户输入拼路径，
+-- 所以 ../ 之类的穿越根本进不来；表里没有的名字一律拒绝。
+--
+-- 为什么是这两个：
+--   feature.local.cfg  随包安装的扩展补充库，项目自己写的，本来就可以改
+--   feature.cfg        独立明文库，存在时 feature.bin 完全不参与加载
+--   feature.bin        加密格式（FWXB + XTEA-CTR），页面上不提供编辑，
+--                      只在存在时提示一句「它在但不生效」
+local FEATURE_DIR = "/etc/fwxd"
+
+local FEATURE_FILES = {
+	{
+		name  = "feature.local.cfg",
+		title = "扩展补充库",
+		desc  = "随固件安装，项目自带，可以自由增删",
+	},
+	{
+		name  = "feature.cfg",
+		title = "独立特征库",
+		desc  = "私有授权库，需自行放入；存在时 feature.bin 不再被读取",
+	},
+}
+
+local FEATURE_MAX = 2 * 1024 * 1024   -- 2 MiB，够放几十份独立库
+
+local FEATURE_STATS = LITE_DIR .. "/stats.json"
+
+local function feature_spec(name)
+	for _, spec in ipairs(FEATURE_FILES) do
+		if spec.name == name then return spec end
+	end
+	return nil
+end
+
+-- 与 feature.c 的 parse_plaintext 同一套判定，用来告诉用户「这行会被静默跳过」：
+--   - 空行、# 开头的行：解释器忽略（#class / #version 是其中有效的两种）
+--   - 其余必须是  id~名字:[...]  且 id > 0
+-- 不匹配的行 C 侧不会报错，只是什么都不做 —— 打错一个符号，规则看着写上去了
+-- 其实没生效，所以这里把行号挑出来给前端显示。
+local function scan_feature(text)
+	local total, rules, classes = 0, 0, 0
+	local ignored = {}
+	for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+		total = total + 1
+		local t = line:gsub("^%s+", ""):gsub("%s+$", "")
+		if t ~= "" then
+			if t:sub(1, 1) == "#" then
+				if t:match("^#class%s") then classes = classes + 1 end
+			else
+				local id = t:match("^(%d+)~")
+				-- 注意这里必须是 ":" + "[" 两个字符：plain 模式下 ":%[" 找的是字面的
+				-- 三个字符（含百分号），永远匹配不到，第一版就栽在这上面。
+				if id and tonumber(id) > 0 and t:find(":[", 1, true) then
+					rules = rules + 1
+				elseif #ignored < 100 then
+					ignored[#ignored + 1] = total
+				end
+			end
+		end
+	end
+	return {
+		lines   = total - 1,   -- 尾部补的那个 \n 不算一行
+		rules   = rules,
+		classes = classes,
+		ignored = ignored,
+	}
+end
+
+local function feature_meta(spec, with_text)
+	local path = FEATURE_DIR .. "/" .. spec.name
+	local st = fs.stat(path)
+	local is_reg = st and st.type == "reg"
+	local size, mtime, text = 0, 0, ""
+	if is_reg then
+		size  = tonumber(st.size) or 0
+		mtime = tonumber(st.mtime) or 0
+		text  = fs.readfile(path) or ""
+	end
+
+	local m = scan_feature(text)
+
+	local bak = fs.stat(path .. ".bak")
+	return {
+		name      = spec.name,
+		title     = spec.title,
+		desc      = spec.desc,
+		path      = path,
+		exists    = is_reg and 1 or 0,
+		size      = size,
+		mtime     = mtime,
+		bak_mtime = (bak and tonumber(bak.mtime)) or 0,
+		lines     = m.lines,
+		rules     = m.rules,
+		classes   = m.classes,
+		ignored   = m.ignored,
+		text      = with_text and text or nil,
+	}
+end
+
+-- 读特征库全文 + 统计。一次把两份都发下来（独立库 31 KB、补充库 10 KB），
+-- 切标签就不用再打一次请求，编辑中的内容也不会因为切换而丢。
+function api_feature_read()
+	local files = {}
+	for _, spec in ipairs(FEATURE_FILES) do
+		files[#files + 1] = feature_meta(spec, true)
+	end
+	local bin = fs.stat(FEATURE_DIR .. "/feature.bin")
+	local bin_reg = bin and bin.type == "reg"
+	json_out({
+		ok         = 1,
+		dir        = FEATURE_DIR,
+		files      = files,
+		bin_exists = bin_reg and 1 or 0,
+		bin_size   = bin_reg and (tonumber(bin.size) or 0) or 0,
+		bin_mtime  = bin_reg and (tonumber(bin.mtime) or 0) or 0,
+	})
+end
+
+-- POST name=feature.cfg&text=<全文>
+-- 落盘顺序：备份 -> 写 .tmp -> rename（原子替换）-> 重启服务 -> 读回真实规则数。
+-- 重启后规则数为 0 说明新库根本没解析出来（比如把整个文件写坏了），
+-- 这时自动把 .bak 放回去再重启一次，页面报错但设备仍是可用状态。
+function api_feature_write()
+	local name = luci.http.formvalue("name") or ""
+	local spec = feature_spec(name)
+	if not spec then
+		json_out({ ok = 0, error = "不支持的文件名：" .. tostring(name) })
+		return
+	end
+
+	local text = luci.http.formvalue("text")
+	if type(text) ~= "string" then
+		json_out({ ok = 0, error = "没有收到内容" })
+		return
+	end
+	if #text > FEATURE_MAX then
+		json_out({ ok = 0, error = "内容超过 2 MiB，已拒绝" })
+		return
+	end
+
+	local m = scan_feature(text)
+	if m.rules == 0 then
+		json_out({ ok = 0, error = "一条有效规则都没有，已拒绝保存（格式：1001~应用名:[tcp;;;example.com;;]）" })
+		return
+	end
+
+	local path = FEATURE_DIR .. "/" .. spec.name
+	fs.mkdirr(FEATURE_DIR)
+
+	-- 1) 备份上一次的内容，写坏了能从设备上人工捞回来
+	local bak = path .. ".bak"
+	local old = fs.readfile(path)
+	if old and old ~= "" then
+		local bf = io.open(bak, "wb")
+		if bf then bf:write(old); bf:close() end
+	end
+
+	-- 2) 原子替换：先写 .tmp 再 rename，中途断电不会留下半个文件
+	local tmp = path .. ".tmp"
+	local f, err = io.open(tmp, "wb")
+	if not f then
+		json_out({ ok = 0, error = "无法写入临时文件：" .. tostring(err or tmp) })
+		return
+	end
+	f:write(text)
+	f:close()
+	-- 注意：nixio 的 chmod 数字参数不按 0644 这种八进制字面量理解，传 420 会得到
+	-- 0240（实测）。这里直接给八进制字符串 "644"，实测结果才是 -rw-r--r--。
+	fs.chmod(tmp, "644")
+	if not fs.rename(tmp, path) then
+		fs.remove(tmp)
+		json_out({ ok = 0, error = "替换文件失败" })
+		return
+	end
+
+	-- 3) 采样器只在启动时解析一次特征库，必须重启才生效。
+	--    为了判断「重启后真的读了新文件」而不是读到旧进程留下的快照，
+	--    先 stop，把运行时产物删掉，再 start —— 之后出现的任何文件都必然
+	--    来自新进程，不需要拿时间戳去猜（stats.json 的 updated 是按秒取的，
+	--    同一秒内重启会读到旧进程那一份，实测因此少算过一条规则）。
+	local APPDB = LITE_DIR .. "/app_names.json"
+	sys.call("/etc/init.d/oaf-lite stop >/dev/null 2>&1")
+	fs.remove(FEATURE_STATS)
+	fs.remove(APPDB)
+	sys.call("/etc/init.d/oaf-lite start >/dev/null 2>&1")
+
+	-- 4) 等新进程把 app_names.json 写出来（启动即写），最多等 20 秒。
+	--    实测整条 restart 就要 5 秒左右 —— 采样器收到 SIGTERM 后要等 conntrack
+	--    子进程收尾，procd 才拉得起新实例，页面上的「保存中」也是这个时间。
+	local names, fresh = nil, false
+	for _ = 1, 80 do
+		local st = fs.stat(APPDB)
+		if st and st.type == "reg" then
+			local raw = read_json_file(APPDB)
+			if raw then names, fresh = raw, true; break end
+		end
+		nixio.nanosleep(0, 250000000)
+	end
+
+	local apps = 0
+	if fresh then
+		for _ in pairs(names) do apps = apps + 1 end
+	end
+
+	-- 5) 一个应用名都没加载出来 = 新库彻底没读进去，回滚
+	local restored = 0
+	if fresh and apps == 0 then
+		local bak_text = fs.readfile(bak)
+		if bak_text and bak_text ~= "" then
+			local rf = io.open(path, "wb")
+			if rf then rf:write(bak_text); rf:close() end
+			fs.chmod(path, "644")
+			sys.call("/etc/init.d/oaf-lite restart >/dev/null 2>&1")
+			restored = 1
+		end
+	end
+
+	local out = feature_meta(spec, false)
+	out.ok       = restored == 0 and 1 or 0
+	out.saved    = 1
+	out.restored = restored
+	out.fresh    = fresh and 1 or 0
+	out.apps     = apps   -- 重启后采样器加载到的应用名总数（0 表示一个都没读到）
+	if restored == 1 then
+		out.error = "重启后一个应用名都没加载出来，已自动回滚到修改前的版本"
+	elseif not fresh then
+		out.warn = "文件已保存，但服务在 20 秒内没有写出 app_names.json，重启可能失败了，请到列表页确认"
+	end
+	json_out(out)
+end
+

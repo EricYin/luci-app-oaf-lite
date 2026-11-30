@@ -351,13 +351,13 @@ out:
 
 /* 追加加载一份「本地补充特征」：不重置索引，按 id 合并。
  *
- * 官方库只有 500 多条域名，实测家里 72 个真实域名只命中 12 个 —— 国内的
- * 大流量基本全走 CDN，douyinstatic / xhscdn / bdstatic 这类域名官方库里
+ * 独立库只有 500 多条域名，实测家里 72 个真实域名只命中 12 个 —— 国内的
+ * 大流量基本全走 CDN，douyinstatic / xhscdn / bdstatic 这类域名独立库里
  * 根本没有，于是几十 GB 的下载全落进「未识别」。用户在自己的
  * feature.local.cfg 里用同一个 id 追加域名即可，不必动厂商文件：
  *   3001~抖音:[tcp;;;douyinstatic.com;;]
  * 解析器按 id 合并（add_name 遇到重复 id 直接跳过，域名/端口照加），
- * 所以既不会覆盖官方规则，也不影响应用名和分类。 */
+ * 所以既不会覆盖独立库的规则，也不影响应用名和分类。 */
 int feature_load_extra(const char *path)
 {
     FILE *f;

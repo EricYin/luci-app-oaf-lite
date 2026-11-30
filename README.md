@@ -21,8 +21,8 @@ luci-app-oaf-lite/
 │   └── common.h
 ├── luasrc/                         # → /usr/lib/lua/luci/
 │   ├── controller/oaf_status_users.lua
-│   ├── model/cbi/oaf_status/{user_list,user_detail}.lua
-│   └── view/oaf_status/{user_list,user_detail}.htm
+│   ├── model/cbi/oaf_status/{user_list,user_detail,settings}.lua
+│   └── view/oaf_status/{user_list,user_detail,settings}.htm
 ├── htdocs/                         # → /www/
 │   ├── cgi-bin/oaf_live            # 实时查询 CGI（必须 0755）
 │   └── luci-static/resources/
@@ -33,7 +33,7 @@ luci-app-oaf-lite/
 │   ├── etc/init.d/oaf-lite
 │   ├── etc/uci-defaults/99-oaf-lite
 │   ├── etc/oaf-lite/nicknames.json
-│   ├── etc/fwxd/feature.local.cfg  # 项目自带的补充库（官方库按授权不入库）
+│   ├── etc/fwxd/feature.local.cfg  # 项目自带的补充库（独立库按授权不入库）
 │   ├── usr/lib/lua/luci/{oaf_lite.lua,oaf_app_names.lua}
 │   ├── usr/lib/lua/luci/i18n/oaf_status.zh-cn.lmo
 │   └── usr/share/oaf_status/{vendors.json,i18n-base64/}
@@ -218,6 +218,16 @@ option feature '/etc/fwxd/feature.cfg'
 ```
 
 没有特征库也能跑：`probe.c` 会退化到端口猜测（443→TLS、80→HTTP、53→DNS），应用名识别率明显下降，但字节/包数统计不受影响。
+
+### 改特征库：列表页右上角的齿轮
+
+`状态 → 用户列表` 右上角、视图切换按钮旁边有一枚齿轮，进去是设置页。目前只有一项功能：
+直接编辑 `/etc/fwxd/feature.local.cfg` 和 `/etc/fwxd/feature.cfg`（`feature.bin` 是加密格式，不给编辑）。
+
+- 保存前按 `feature.c` 同一套规则扫一遍，一行有效规则都没有就拒绝写入（避免把库写成空的）。
+- 落盘顺序：`.bak` 留旧内容 → 写 `.tmp` → `rename` 原子替换 → `stop` / 删运行时产物 / `start`。
+  用新进程写出的 `app_names.json` 确认真的读到了新文件；重启后一个应用名都没加载出来会自动回滚。
+- 一次保存约 5 秒：采样器收到 SIGTERM 后要等 conntrack 子进程收尾，procd 才拉得起新实例。
 
 > **2026-11-29 修正**：原版 `oaf_lite.c` 在 `feature_load()` 失败时直接 `return 1`，`/etc/init.d/oaf-lite` 也无条件 `return 1` —— 也就是「没有特征库 = 守护进程根本不起」。这与上面那句「没有特征库也能跑」矛盾。现在两处都改成只告警、带空规则集启动，所有流落到 `OTHER`。原因很实际：ponwrt 源码树并不带 `/etc/fwxd/feature.cfg`，自包含安装必然踩到。
 

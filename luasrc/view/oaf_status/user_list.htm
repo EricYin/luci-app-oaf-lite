@@ -176,6 +176,10 @@ function oafAppIconSrc(id) {
 				var mode = $(this).data('mode');
 				switch_view_mode(mode);
 			});
+			// 齿轮：进设置页。和视图切换按钮同一组，手机端那两个藏了、这个留着。
+			$(document).on('click', '#oaf_settings_btn', function() {
+				window.location.href = "<%=url('admin/status/oaf_users/settings')%>";
+			});
 		}
 
 		function get_card_row_layout($cards) {
@@ -2099,6 +2103,9 @@ function oafAppIconSrc(id) {
 			<button type="button" id="view_mode_card_btn" class="view-mode-btn" data-mode="card" title="Card Mode" aria-label="Card Mode">
 				<span class="view-mode-icon view-mode-icon-card"></span>
 			</button>
+			<button type="button" id="oaf_settings_btn" class="view-mode-btn" title="设置" aria-label="设置">
+				<svg class="view-mode-icon view-mode-icon-gear" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 15.5A3.5 3.5 0 0 1 8.5 12 3.5 3.5 0 0 1 12 8.5 3.5 3.5 0 0 1 15.5 12 3.5 3.5 0 0 1 12 15.5m7.43-2.53c.04-.32.07-.64.07-.97s-.03-.66-.07-1l2.11-1.63c.19-.15.24-.42.12-.64l-2-3.46c-.12-.22-.39-.31-.61-.22l-2.49 1c-.52-.39-1.06-.73-1.69-.98l-.37-2.65A.5.5 0 0 0 14 2h-4c-.25 0-.46.18-.5.42l-.37 2.65c-.63.25-1.17.59-1.69.98l-2.49-1c-.22-.09-.49 0-.61.22l-2 3.46c-.13.22-.07.49.12.64L4.57 11c-.04.34-.07.67-.07 1s.03.65.07.97l-2.11 1.66c-.19.15-.25.42-.12.64l2 3.46c.12.22.39.3.61.22l2.49-1.01c.52.4 1.06.74 1.69.99l.37 2.65c.04.24.25.42.5.42h4c.25 0 .46-.18.5-.42l.37-2.65c.63-.26 1.17-.59 1.69-.99l2.49 1.01c.22.08.49 0 .61-.22l2-3.46c.12-.22.07-.49-.12-.64z"/></svg>
+			</button>
 		</div>
 
 		<div id="user_table_wrapper" class="user-table-wrapper">
@@ -2384,6 +2391,18 @@ function oafAppIconSrc(id) {
 		color: #2563eb;
 		background: rgba(59, 130, 246, 0.12);
 		border-color: rgba(59, 130, 246, 0.45);
+	}
+
+	/* 齿轮紧挨着两个视图按钮，多隔一点，免得被当成第三个视图模式 */
+	#oaf_settings_btn {
+		margin-left: 3px;
+	}
+
+	/* 另外两个按钮的图标是 ::before/::after 伪元素，不吃内容盒宽度；齿轮是真的
+	   <svg> 子元素，而主题给 button 加了 padding:6px 12px，23px 的按钮内容盒被算成
+	   0 宽，flex 子项直接压到 0 —— 图标就凭空消失了。给它一条不给缩的 flex-basis。 */
+	.view-mode-icon-gear {
+		flex: 0 0 11px;
 	}
 
 	[data-darkmode="true"] .view-mode-btn {
@@ -2795,8 +2814,11 @@ function oafAppIconSrc(id) {
 
 	@media (max-width: 768px) {
 		.user-view-toolbar {
-			justify-content: flex-start;
-			/* 只剩卡片视图，切换按钮没有意义，藏掉省一行高度 */
+			justify-content: flex-end;
+			/* 手机只剩卡片视图，两个切换按钮没有意义，藏掉；设置齿轮要留着 */
+		}
+		#view_mode_list_btn,
+		#view_mode_card_btn {
 			display: none !important;
 		}
 

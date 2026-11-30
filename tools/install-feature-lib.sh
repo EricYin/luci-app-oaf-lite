@@ -1,13 +1,13 @@
 #!/bin/sh
 # 把 OAF 特征库补装到设备的 /etc/fwxd/ 并重启采样器。
 #
-# 为什么需要这个脚本：官方特征库是买来的私有库（文件头写明「仅限购买者个人
+# 为什么需要这个脚本：独立特征库是买来的私有库（文件头写明「仅限购买者个人
 # 使用，严禁公开给任何第三方或集成到固件中出售」），所以它不随本仓库分发、
 # 也不进固件构建。而 /etc 在 overlayfs 上，重启不丢、**刷机才丢** —— 每次
 # sysupgrade 之后跑一遍本脚本即可，不需要重新编译固件。
 #
 # 注意：本项目自己写的补充库 root/etc/fwxd/feature.local.cfg 是随固件装的，
-# 刷完机就有。这个脚本只补「官方库」那两份文件（以及顺手把补充库对齐到当前版本）。
+# 刷完机就有。这个脚本只补「独立库」那两份文件（以及顺手把补充库对齐到当前版本）。
 #
 # 用法：
 #   tools/install-feature-lib.sh                     # 用默认源目录和 192.168.13.1
@@ -15,7 +15,7 @@
 #   OAF_HOST=192.168.1.1 tools/install-feature-lib.sh
 #   OAF_PASS=xxx tools/install-feature-lib.sh        # 免交互（否则提示输入）
 #
-# 源目录里需要有 feature.cfg（明文，优先）或 feature.bin（官方加密版），
+# 源目录里需要有 feature.cfg（明文，优先）或 feature.bin（加密版），
 # feature.local.cfg 可选。三者都在时全部安装。
 
 set -e
@@ -43,7 +43,7 @@ $1"
 if [ -f "$SRC/feature.cfg" ]; then add_file "$SRC/feature.cfg"; fi
 if [ -f "$SRC/feature.bin" ]; then add_file "$SRC/feature.bin"; fi
 
-# feature.local.cfg 是本项目自己的补充库（补官方私有库覆盖不到的 CDN 域名），
+# feature.local.cfg 是本项目自己的补充库（补独立私有库覆盖不到的 CDN 域名），
 # 跟 feature.cfg/bin 不是一回事：后者是买来的、不能进仓库，前者是我们写的。
 #
 # 优先级：包里那份（root/etc/fwxd/，随固件装、跟着本仓库演进）> 源目录里那份。

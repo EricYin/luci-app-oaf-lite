@@ -198,7 +198,7 @@ int main(int argc, char **argv)
     if (do_selftest) return selftest(feature);
 
     /* 特征库缺失不致命：没有它只是应用名全部落到 OTHER，流量记账照旧。
-     * 典型场景是自包含安装（未附带 OAF 官方私有特征库）——这时宁可起一个
+     * 典型场景是自包含安装（未附带独立私有特征库）——这时宁可起一个
      * 「只有 IP、没有应用名」的采样器，也不要让整页空着。
      * 想恢复应用识别：把正文特征库放到 /etc/fwxd/feature.cfg 后重启服务。 */
     if (feature_load(feature) != 0) {
@@ -206,8 +206,8 @@ int main(int argc, char **argv)
                         "continuing with empty rule set (app names -> OTHER)\n",
                 feature);
     }
-    /* 本地补充特征：按 id 追加域名，用来补官方库覆盖不到的 CDN。
-     * 文件不存在是正常情况（回到纯官方库）。 */
+    /* 本地补充特征：按 id 追加域名，用来补独立库覆盖不到的 CDN。
+     * 文件不存在是正常情况（回到纯独立库）。 */
     {
         char extra[256];
         const char *slash = strrchr(feature, '/');

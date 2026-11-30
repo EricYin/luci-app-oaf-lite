@@ -1329,7 +1329,7 @@
 		if (note) {
 			note.textContent = total > 0
 				? '合计 ' + formatTraffic(total) + '，其中未识别 ' + formatTraffic(unknownBytes)
-				  + '。未识别是官方特征库没有对应规则的连接，补特征库规则后可归类；'
+				  + '。未识别是独立特征库没有对应规则的连接，补特征库规则后可归类；'
 				  + '本表字节包含硬件加速流量。'
 				: '暂无数据（采集器启动后开始累计）。';
 		}
